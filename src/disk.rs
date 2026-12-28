@@ -94,6 +94,26 @@ fn read_block_io(device: &str) -> Option<(u64, u64)> {
     parse_block_io_stat(&text)
 }
 
+/// Contadores de E/S del disco completo: sectores leídos, escritos y `io_ticks`.
+/// Solo lee sysfs; no abre el dispositivo ni despierta un disco en reposo.
+pub fn read_block_io_counters(device: &str) -> Option<(u64, u64, u64)> {
+    let disk = parent_disk(device);
+    let kname = disk.trim_start_matches("/dev/");
+    if kname.is_empty() || kname.contains('/') {
+        return None;
+    }
+    let text = fs::read_to_string(format!("/sys/block/{kname}/stat")).ok()?;
+    parse_block_io_counters(&text)
+}
+
+pub fn parse_block_io_counters(text: &str) -> Option<(u64, u64, u64)> {
+    let fields = text.split_whitespace().collect::<Vec<_>>();
+    let read_sectors = fields.get(2)?.parse().ok()?;
+    let write_sectors = fields.get(6)?.parse().ok()?;
+    let io_ticks = fields.get(9)?.parse().ok()?;
+    Some((read_sectors, write_sectors, io_ticks))
+}
+
 pub fn sleep_io_advanced(baseline: (u64, u64), current: (u64, u64), elapsed_secs: i64) -> bool {
     elapsed_secs >= 3 && (current.0 > baseline.0.saturating_add(2) || current.1 > baseline.1.saturating_add(2))
 }
@@ -141,6 +161,26 @@ fn sleeping_entry(device: &str) -> Option<SleepEntry> {
 
 pub fn device_is_sleeping(device: &str) -> bool {
     sleeping_entry(device).is_some()
+}
+
+/// `true` si el disco está en reposo. Usa el mapa de sueño, la caché y `hdparm -C`.
+/// No abre el sistema de archivos ni llama a `smartctl`.
+pub fn device_reports_standby(device: &str) -> bool {
+    if device.is_empty() || !device.starts_with("/dev/") {
+        return false;
+    }
+    if device_is_sleeping(device) {
+        return true;
+    }
+    if let Some(hit) = cached_telemetry(device) {
+        if hit.power_state == "standby" {
+            return true;
+        }
+        if hit.power_state == "active" && hit.at.elapsed() < TELEMETRY_TTL {
+            return false;
+        }
+    }
+    read_power_state(device) == "standby"
 }
 
 pub fn drive_is_sleeping(nas_root: &Path, name: &str) -> bool {
@@ -1168,6 +1208,7 @@ mod tests {
     fn lee_contadores_sysfs_sin_tocar_el_disco() {
         let stat = "10 0 80 4 3 0 24 1 0 5 5";
         assert_eq!(parse_block_io_stat(stat), Some((10, 3)));
+        assert_eq!(parse_block_io_counters(stat), Some((80, 24, 5)));
         assert!(!sleep_io_advanced((10, 3), (12, 5), 8));
         assert!(sleep_io_advanced((10, 3), (13, 3), 3));
         assert!(sleep_io_advanced((10, 3), (10, 6), 4));

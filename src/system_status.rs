@@ -1,11 +1,13 @@
 //! Estado en vivo del mini PC leído de /proc y /sys, sin procesos externos.
 
+use crate::disk;
 use crate::mounts::space_for_path;
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 const HISTORY: usize = 30;
 
@@ -34,6 +36,7 @@ pub struct SystemStatus {
     pub temperatures: Vec<TempSensor>,
     pub primary_temp_c: Option<f64>,
     pub storage: StorageStatus,
+    pub hdds: Vec<HddStatus>,
     pub uptime_secs: u64,
     pub hostname: String,
     pub kernel: String,
@@ -86,7 +89,43 @@ pub struct StorageStatus {
     pub free_bytes: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct HddStatus {
+    pub id: String,
+    pub label: String,
+    pub device: String,
+    pub used_bytes: u64,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub used_percent: f64,
+    pub read_bytes_per_sec: f64,
+    pub write_bytes_per_sec: f64,
+    pub io_util_percent: f64,
+    pub power_state: String,
+    pub temperature_c: Option<i64>,
+}
+
+#[derive(Clone)]
+struct DiskIoPrev {
+    at: Instant,
+    read_sectors: u64,
+    write_sectors: u64,
+    io_ticks: u64,
+    read_bytes_per_sec: f64,
+    write_bytes_per_sec: f64,
+    io_util_percent: f64,
+}
+
+fn disk_sampler() -> &'static Mutex<HashMap<String, DiskIoPrev>> {
+    static SAMPLER: OnceLock<Mutex<HashMap<String, DiskIoPrev>>> = OnceLock::new();
+    SAMPLER.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub fn read_status() -> SystemStatus {
+    read_status_for(Path::new(""))
+}
+
+pub fn read_status_for(nas_root: &Path) -> SystemStatus {
     let cpu = read_cpu();
     let temperatures = read_temperatures();
     let primary_temp_c = pick_primary_temp(&temperatures);
@@ -96,12 +135,221 @@ pub fn read_status() -> SystemStatus {
         temperatures,
         primary_temp_c,
         storage: read_storage(),
+        hdds: read_hdds(nas_root),
         uptime_secs: read_uptime(),
         hostname: read_trimmed("/proc/sys/kernel/hostname"),
         kernel: read_trimmed("/proc/sys/kernel/osrelease"),
         arch: std::env::consts::ARCH.to_string(),
         wireguard_up: Path::new("/sys/class/net/wg0").exists(),
     }
+}
+
+fn read_hdds(nas_root: &Path) -> Vec<HddStatus> {
+    let mut hdds = Vec::new();
+    if nas_root.as_os_str().is_empty() {
+        return hdds;
+    }
+    let Ok(entries) = fs::read_dir(nas_root) else {
+        return hdds;
+    };
+    let mounts = read_proc_mounts();
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().to_string();
+        if id.starts_with('.') {
+            continue;
+        }
+        hdds.push(read_hdd(nas_root, &id, &entry.path(), &mounts));
+    }
+    hdds.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+    hdds
+}
+
+fn read_hdd(nas_root: &Path, id: &str, path: &Path, mounts: &[(String, String)]) -> HddStatus {
+    let folder = nas_root.join(id);
+    let mapped = mount_for_path(mounts, &folder).or_else(|| mount_for_path(mounts, path));
+    let independent = mapped
+        .as_ref()
+        .map(|(_, mount_point)| paths_equal(Path::new(mount_point), &folder))
+        .unwrap_or(false);
+    let device = mapped
+        .as_ref()
+        .map(|(source, _)| disk::parent_disk(source))
+        .filter(|value| value.starts_with("/dev/"))
+        .unwrap_or_default();
+    let sleeping = independent && !device.is_empty() && disk::device_reports_standby(&device);
+    let (power_state, temperature_c) = if sleeping {
+        ("standby".into(), None)
+    } else if independent {
+        disk::drive_listing_telemetry(nas_root, id)
+    } else {
+        ("active".into(), None)
+    };
+    let sleeping = sleeping || power_state == "standby";
+    let (total, free, avail) = if sleeping {
+        disk::remembered_drive_space(id).unwrap_or((0, 0, 0))
+    } else {
+        let space = space_for_path(path).unwrap_or((0, 0, 0));
+        if space.0 > 0 {
+            disk::remember_drive_space(id, space.0, space.1, space.2);
+        }
+        space
+    };
+    let free_bytes = avail.max(free);
+    let used_bytes = total.saturating_sub(free_bytes);
+    let used_percent = if total > 0 {
+        ((used_bytes as f64 / total as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let (read_bytes_per_sec, write_bytes_per_sec, io_util_percent) = if device.is_empty() {
+        (0.0, 0.0, 0.0)
+    } else {
+        sample_disk_io(&device)
+    };
+    HddStatus {
+        id: id.to_string(),
+        label: hdd_label(id, &device),
+        device,
+        used_bytes,
+        free_bytes,
+        total_bytes: total,
+        used_percent,
+        read_bytes_per_sec,
+        write_bytes_per_sec,
+        io_util_percent,
+        power_state: if sleeping { "standby".into() } else { power_state },
+        temperature_c: if sleeping { None } else { temperature_c },
+    }
+}
+
+fn hdd_label(id: &str, device: &str) -> String {
+    let kname = device.trim_start_matches("/dev/");
+    if !kname.is_empty() && !kname.contains('/') {
+        if let Ok(model) = fs::read_to_string(format!("/sys/block/{kname}/device/model")) {
+            let model = model.trim();
+            if !model.is_empty() {
+                return format!("{id} · {model}");
+            }
+        }
+    }
+    id.to_string()
+}
+
+fn read_proc_mounts() -> Vec<(String, String)> {
+    let Ok(text) = fs::read_to_string("/proc/mounts") else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(device) = parts.next() else { continue };
+        let Some(mount) = parts.next() else { continue };
+        rows.push((unescape_mount(device), unescape_mount(mount)));
+    }
+    rows
+}
+
+fn unescape_mount(value: &str) -> String {
+    value
+        .replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+fn mount_for_path<'a>(mounts: &'a [(String, String)], path: &Path) -> Option<&'a (String, String)> {
+    mounts
+        .iter()
+        .filter(|(_, mount_point)| path_starts_with(path, Path::new(mount_point)))
+        .max_by_key(|(_, mount_point)| mount_point.len())
+}
+
+fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+    let path = trim_path(path);
+    let prefix = trim_path(prefix);
+    if prefix == "/" {
+        return path.starts_with('/');
+    }
+    path == prefix || path.starts_with(&format!("{prefix}/"))
+}
+
+fn paths_equal(left: &Path, right: &Path) -> bool {
+    trim_path(left) == trim_path(right)
+}
+
+fn trim_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let trimmed = text.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sample_disk_io(device: &str) -> (f64, f64, f64) {
+    let Some((read_sectors, write_sectors, io_ticks)) = disk::read_block_io_counters(device) else {
+        return (0.0, 0.0, 0.0);
+    };
+    let now = Instant::now();
+    let mut sampler = disk_sampler().lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(prev) = sampler.get(device) {
+        let elapsed = now.saturating_duration_since(prev.at).as_secs_f64();
+        if elapsed < 0.2 {
+            return (
+                prev.read_bytes_per_sec,
+                prev.write_bytes_per_sec,
+                prev.io_util_percent,
+            );
+        }
+    }
+    let prev = sampler.get(device).cloned();
+    let Some(prev) = prev else {
+        sampler.insert(
+            device.to_string(),
+            DiskIoPrev {
+                at: now,
+                read_sectors,
+                write_sectors,
+                io_ticks,
+                read_bytes_per_sec: 0.0,
+                write_bytes_per_sec: 0.0,
+                io_util_percent: 0.0,
+            },
+        );
+        return (0.0, 0.0, 0.0);
+    };
+    let elapsed = now.saturating_duration_since(prev.at).as_secs_f64();
+    let read_delta = read_sectors.saturating_sub(prev.read_sectors) as f64;
+    let write_delta = write_sectors.saturating_sub(prev.write_sectors) as f64;
+    let tick_delta = io_ticks.saturating_sub(prev.io_ticks) as f64;
+    let read_bps = (read_delta * 512.0) / elapsed;
+    let write_bps = (write_delta * 512.0) / elapsed;
+    let util = ((tick_delta / (elapsed * 1000.0)) * 100.0).clamp(0.0, 100.0);
+    let rates = (
+        (read_bps * 10.0).round() / 10.0,
+        (write_bps * 10.0).round() / 10.0,
+        (util * 10.0).round() / 10.0,
+    );
+    sampler.insert(
+        device.to_string(),
+        DiskIoPrev {
+            at: now,
+            read_sectors,
+            write_sectors,
+            io_ticks,
+            read_bytes_per_sec: rates.0,
+            write_bytes_per_sec: rates.1,
+            io_util_percent: rates.2,
+        },
+    );
+    rates
 }
 
 fn read_cpu() -> CpuStatus {
@@ -356,6 +604,10 @@ mod tests {
         assert!(second.uptime_secs > 0);
         assert_eq!(second.storage.mount_point, "/");
         assert!(second.storage.total_bytes > 0);
+        assert!(second.hdds.is_empty() || second.hdds.iter().all(|hdd| hdd.used_percent >= 0.0));
+        assert!(path_starts_with(Path::new("/tmp/nas/disco1"), Path::new("/")));
+        assert!(path_starts_with(Path::new("/srv/hdds/HGST_1TB"), Path::new("/srv/hdds")));
+        assert!(!path_starts_with(Path::new("/srv/hdds2"), Path::new("/srv/hdds")));
         assert!(second.cpu.usage_percent >= 0.0 && second.cpu.usage_percent <= 100.0);
         let _ = first;
     }

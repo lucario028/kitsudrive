@@ -184,7 +184,10 @@ function setTab(tab, fromHistory) {
     state.activityPane = "copias";
     tab = "actividad";
   }
-  if (tab !== "ajustes") closeSystemStatus(false);
+  if (tab !== "ajustes") {
+    closeSystemStatus(false);
+    closeLiveUsers(false);
+  }
   state.tab = tab;
   document.querySelectorAll(".tab").forEach((el) => el.classList.toggle("active", el.id === `tab-${tab}`));
   document.querySelectorAll(".nav-btn").forEach((el) => el.classList.toggle("active", el.dataset.tab === tab));
@@ -196,6 +199,7 @@ function setTab(tab, fromHistory) {
   if ($("cloud-search-btn")) $("cloud-search-btn").classList.toggle("hidden", !cloudBrowse);
   if ($("cloud-link-btn")) $("cloud-link-btn").classList.toggle("hidden", !cloudBrowse);
   render();
+  sendPresenceHeartbeat();
   if (!fromHistory) pushAppHistory({ tab, path: state.nasPath || "" });
 }
 
@@ -213,6 +217,7 @@ async function boot() {
       showApp();
       ensureHistorySentinel();
       await refreshAll();
+      try { await startUserSession(); } catch (_) {}
       startPoll();
     } catch (err) {
       $("gate-error").hidden = false;
@@ -265,6 +270,7 @@ async function boot() {
   $("player-play").addEventListener("click", () => {
     requestAppFullscreen();
     startPlaybackWhenReady(selectedPlayerStart());
+    setTimeout(() => sendPresenceHeartbeat(), 700);
   });
   $("player-toggle").addEventListener("click", togglePlayerPlayback);
   $("player-center-back").addEventListener("click", () => queueSkipPlayer(-10));
@@ -390,6 +396,7 @@ async function boot() {
       showApp();
       ensureHistorySentinel();
       await refreshAll();
+      try { await startUserSession(); } catch (_) {}
       startPoll();
     } catch {
       logout();
@@ -610,9 +617,13 @@ function render() {
   if (state.tab === "ajustes") {
     renderSettings();
     refreshSystemStatusGlance();
+    refreshLiveUsersGlance();
+    startLiveUsersGlancePoll();
   } else {
     closeSystemStatus(false);
+    closeLiveUsers(false);
     stopSystemStatusPoll();
+    stopLiveUsersGlancePoll();
   }
 }
 
@@ -1233,6 +1244,7 @@ function renderNas() {
       };
     });
     renderRailDrives();
+    renderNasHistory();
     return;
   }
   const offline = nasIsOffline();
@@ -1435,6 +1447,7 @@ function fileRowHtml(e) {
     <button type="button" class="linkish" data-open="${esc(e.path)}" data-dir="${e.is_dir ? 1 : 0}" data-name="${esc(e.name)}">
       <strong class="file-name">${esc(e.name)}</strong>
       <div class="muted mobile-meta">${e.is_dir ? "Carpeta" : fmtBytes(e.size)}</div>
+      ${resumeHintHtml(e)}
     </button>
     <span class="col-size muted">${e.is_dir ? "—" : fmtBytes(e.size)}</span>
     <span class="col-mod muted">${formatModified(e.modified)}</span>
@@ -1448,7 +1461,7 @@ function fileCardHtml(e) {
   const offline = nasIsOffline();
   const thumb = !offline && mediaKind(e.name) === "image" ? `<img alt="" src="${mediaUrl(e.path, false)}" style="width:100%;height:84px;object-fit:cover;border-radius:8px">` : `<span class="file-icon"><span class="material-symbols-rounded">${fileIconName(e)}</span></span>`;
   return `<div class="file-card ${selected ? "selected" : ""} ${isCutPath(e.path) ? "cut" : ""}" data-path="${esc(e.path)}" tabindex="0">
-    <button type="button" class="linkish" data-open="${esc(e.path)}" data-dir="${e.is_dir ? 1 : 0}" data-name="${esc(e.name)}">${thumb}<strong class="file-name">${esc(e.name)}</strong></button>
+    <button type="button" class="linkish" data-open="${esc(e.path)}" data-dir="${e.is_dir ? 1 : 0}" data-name="${esc(e.name)}">${thumb}<strong class="file-name">${esc(e.name)}</strong>${resumeHintHtml(e)}</button>
     ${offline ? "" : `<button type="button" class="icon-btn" data-more="${esc(e.path)}" data-name="${esc(e.name)}" aria-label="Acciones"><span class="material-symbols-rounded">more_vert</span></button>`}
   </div>`;
 }
@@ -1533,6 +1546,8 @@ async function openNas(path, fromHistory) {
     else renderNas();
     if (!fromHistory) pushAppHistory({ tab: "nas", path: state.nasPath });
     renderClipboardBanner();
+    recordFolderVisit(state.nasPath);
+    sendPresenceHeartbeat();
   } catch (err) {
     toast(err.message);
   }
@@ -1622,6 +1637,8 @@ async function playMedia(path, name) {
   cancelPlayerRetry();
   stopPlayerWatchdog();
   state.playerStart = 0;
+  state.playerLastPosition = 0;
+  state.playerClosingPlayback = false;
   state.playerCues = [];
   state.playerSubPrefetch = null;
   state.playerStarting = false;
@@ -1683,10 +1700,12 @@ async function playMedia(path, name) {
     $("player-play").disabled = false;
     $("player-controls").classList.remove("hidden");
     setupPlayerSeek();
+    applySavedResume(path, name);
   } catch (err) {
     toast(err.message);
     $("player-play").disabled = false;
     $("player-controls").classList.remove("hidden");
+    applySavedResume(path, name);
   } finally {
     if ($("player-preplay-spin")) $("player-preplay-spin").classList.add("hidden");
     focusPreplayPlay();
@@ -1763,6 +1782,8 @@ function selectedSubtitleMeta() {
 }
 
 function playbackModeLabel() {
+  if (state.castStatus && state.castStatus.active) return "Cast";
+  if (state.hlsSession) return "HLS";
   const mode = ($("player-stage-mode") && $("player-stage-mode").value) || ($("player-mode") && $("player-mode").value) || "remux";
   if (mode === "vaapi" || mode === "software") return "Transcode";
   if (mode === "direct" || mode === "directo") return "Directo";
@@ -2961,6 +2982,10 @@ function bindPlayerStageEvents() {
     if (!state.userPaused) startPlayerWatchdog();
   });
   video.addEventListener("pause", () => {
+    if (state.userPaused && !state.playerClosingPlayback) {
+      savePlaybackProgress(true);
+      sendPresenceHeartbeat();
+    }
     syncPlayerToggle();
     if (state.userPaused || state.playerStreamLoading || state.playerFinished) {
       if (state.userPaused) setPlayerBuffering(false);
@@ -2975,6 +3000,7 @@ function bindPlayerStageEvents() {
     if (!state.playerSeeking) updatePlayerClock(playerRealTime());
     renderPlayerSubs();
     if (!video.paused) notePlayerProgress();
+    if (state.playerStarted) state.playerLastPosition = playerRealTime();
   });
   ["waiting", "stalled", "seeking", "loadstart"].forEach((name) => {
     video.addEventListener(name, () => {
@@ -3957,6 +3983,11 @@ function renderCastRemote() {
 }
 
 function closePlayer() {
+  const resumeAt = state.playerStarted ? playerRealTime() : (state.playerLastPosition || 0);
+  state.playerClosingPlayback = true;
+  if (state.playerStarted || resumeAt > 1) savePlaybackProgress(true, resumeAt);
+  sendPresenceHeartbeat();
+  if ($("player-resume-hint")) $("player-resume-hint").classList.add("hidden");
   clearTimeout(state.pretranscodeTimer);
   state.pretranscodeId = "";
   stopHlsSession();
@@ -4004,6 +4035,7 @@ function closePlayer() {
   state.playerStarted = false;
   state.playerSeeking = false;
   state.playerStart = 0;
+  state.playerClosingPlayback = false;
 }
 
 async function startPairFromGate() {
@@ -4654,89 +4686,285 @@ function systemStatusGlance(status) {
   return `CPU ${cpu}% · RAM ${ram} · Temp ${temp} · Encendido ${formatUptime(status.uptime_secs)}`;
 }
 
-function paintSystemStatus() {
-  const status = state.systemStatus;
-  if ($("system-status-glance")) $("system-status-glance").textContent = systemStatusGlance(status);
+function setText(id, value) {
+  const el = $(id);
+  if (el && el.textContent !== String(value)) el.textContent = String(value);
+}
+
+function setBar(id, pct) {
+  const el = $(id);
+  if (!el) return;
+  const width = `${Math.max(0, Math.min(100, Number(pct) || 0))}%`;
+  if (el.style.width !== width) el.style.width = width;
+}
+
+function ensureSystemStatusLayout() {
   const screen = $("system-status-screen");
-  if (!screen || screen.classList.contains("hidden")) return;
-  const focusedId = document.activeElement && document.activeElement.id;
-  if (!status) {
-    screen.innerHTML = `
-      <div class="row system-status-head">
-        <button type="button" class="icon-btn" id="system-status-back" aria-label="Atrás"><span class="material-symbols-rounded">arrow_back</span></button>
-        <h2>Estado del Mini PC</h2>
-      </div>
-      <div class="muted">Leyendo el estado del mini PC…</div>`;
-    $("system-status-back").onclick = () => closeSystemStatus(true);
-    try { $("system-status-back").focus(); } catch (_) {}
-    return;
-  }
-  const cpu = status.cpu || {};
-  const mem = status.memory || {};
-  const storage = status.storage || {};
-  const cores = (cpu.cores || []).map((value, index) => `
-    <div class="core-row"><span>Núcleo ${index + 1}</span><div class="bar"><span style="width:${Math.max(0, Math.min(100, value))}%"></span></div><strong>${Math.round(value)}%</strong></div>
-  `).join("");
-  const sensors = (status.temperatures || []).map((sensor) => `
-    <div class="sensor-row"><span>${esc(sensor.name)}</span><strong class="temp-pill ${tempLevel(sensor.celsius)}">${Number(sensor.celsius).toFixed(1)} °C</strong></div>
-  `).join("") || `<div class="muted">No hay sensores legibles.</div>`;
-  const ramPct = mem.total_bytes ? Math.round((mem.used_bytes / mem.total_bytes) * 100) : 0;
-  const swapPct = mem.swap_total_bytes ? Math.round((mem.swap_used_bytes / mem.swap_total_bytes) * 100) : 0;
-  const diskPct = storage.total_bytes ? Math.round((storage.used_bytes / storage.total_bytes) * 100) : 0;
-  const temp = status.primary_temp_c;
+  if (!screen || screen.dataset.ready === "1") return screen;
   screen.innerHTML = `
     <div class="row system-status-head">
       <button type="button" class="icon-btn" id="system-status-back" aria-label="Atrás"><span class="material-symbols-rounded">arrow_back</span></button>
       <h2>Estado del Mini PC</h2>
     </div>
-    <div class="system-status-grid">
+    <div class="muted" id="ss-loading">Leyendo el estado del mini PC…</div>
+    <div class="system-status-grid hidden" id="ss-grid">
       <section class="card">
         <h3>CPU</h3>
-        <div class="system-big">${Math.round(cpu.usage_percent || 0)}%</div>
-        ${sparklineSvg(cpu.history)}
-        <div class="muted">${esc(cpu.model || "CPU")} · ${cpu.core_count || 0} núcleos</div>
-        <div class="muted">Carga ${Number((cpu.loadavg && cpu.loadavg["1m"]) || 0).toFixed(2)} · ${Number((cpu.loadavg && cpu.loadavg["5m"]) || 0).toFixed(2)} · ${Number((cpu.loadavg && cpu.loadavg["15m"]) || 0).toFixed(2)}</div>
-        <div class="core-list">${cores}</div>
+        <div class="system-big" id="ss-cpu">—</div>
+        <div id="ss-spark">${sparklineSvg([])}</div>
+        <div class="muted" id="ss-cpu-model">CPU</div>
+        <div class="muted" id="ss-cpu-load">Carga —</div>
+        <div class="core-list" id="ss-cores"></div>
       </section>
       <section class="card">
         <h3>Memoria</h3>
-        <div>RAM ${fmtBytes(mem.used_bytes)} usados · ${fmtBytes(mem.available_bytes)} disponibles · ${fmtBytes(mem.total_bytes)}</div>
-        <div class="bar"><span style="width:${ramPct}%"></span></div>
-        <div class="muted">Caché ${fmtBytes(mem.cached_bytes)}</div>
-        <div>Swap ${fmtBytes(mem.swap_used_bytes)} de ${fmtBytes(mem.swap_total_bytes)}</div>
-        <div class="bar"><span style="width:${swapPct}%"></span></div>
+        <div id="ss-ram">RAM —</div>
+        <div class="bar"><span id="ss-ram-bar"></span></div>
+        <div class="muted" id="ss-cache">Caché —</div>
+        <div id="ss-swap">Swap —</div>
+        <div class="bar"><span id="ss-swap-bar"></span></div>
       </section>
       <section class="card">
         <h3>Temperatura</h3>
-        <div class="system-big"><span class="temp-pill ${tempLevel(temp)}">${temp == null ? "—" : `${Number(temp).toFixed(1)} °C`}</span></div>
-        <div class="muted">${temp == null ? "Sin sensor principal" : `Estado ${tempLabel(temp)}`}</div>
-        <div class="sensor-list">${sensors}</div>
+        <div class="system-big"><span class="temp-pill" id="ss-temp">—</span></div>
+        <div class="muted" id="ss-temp-state">Sin sensor principal</div>
+        <div class="sensor-list" id="ss-sensors"></div>
       </section>
       <section class="card">
         <h3>Almacenamiento del sistema</h3>
-        <div>${esc(storage.mount_point || "/")} · ${fmtBytes(storage.used_bytes)} usados · ${fmtBytes(storage.free_bytes)} libres · ${fmtBytes(storage.total_bytes)}</div>
-        <div class="bar"><span style="width:${diskPct}%"></span></div>
+        <div id="ss-storage">—</div>
+        <div class="bar"><span id="ss-storage-bar"></span></div>
+      </section>
+      <section class="card" style="grid-column:1/-1">
+        <h3>Discos conectados (HDD)</h3>
+        <div class="hdd-list" id="ss-hdds"><div class="muted">No hay discos conectados.</div></div>
       </section>
       <section class="card">
         <h3>Tiempo encendido y sistema</h3>
-        <div class="system-big">${esc(formatUptime(status.uptime_secs))}</div>
-        <div>Host: ${esc(status.hostname || "—")}</div>
-        <div>Kernel: ${esc(status.kernel || "—")}</div>
-        <div>Arquitectura: ${esc(status.arch || "—")}</div>
-        <div>WireGuard: <span class="offline-pill ${status.wireguard_up ? "wg-up" : ""}">${status.wireguard_up ? "wg0 activo" : "wg0 apagado"}</span></div>
+        <div class="system-big" id="ss-uptime">—</div>
+        <div id="ss-host">Host: —</div>
+        <div id="ss-kernel">Kernel: —</div>
+        <div id="ss-arch">Arquitectura: —</div>
+        <div>WireGuard: <span class="offline-pill" id="ss-wg">wg0 apagado</span></div>
       </section>
     </div>`;
+  screen.dataset.ready = "1";
   $("system-status-back").onclick = () => closeSystemStatus(true);
-  const keep = focusedId && $(focusedId);
-  try { (keep || $("system-status-back")).focus(); } catch (_) {}
+  return screen;
+}
+
+function syncKeyedRows(container, items, keyOf, createRow, patchRow) {
+  if (!container) return;
+  const wanted = items.map(keyOf);
+  [...container.children].forEach((child) => {
+    const key = child.dataset.key;
+    if (key && !wanted.includes(key)) child.remove();
+  });
+  items.forEach((item, index) => {
+    const key = keyOf(item);
+    let row = [...container.children].find((child) => child.dataset.key === key);
+    if (!row) {
+      row = createRow(item, key);
+      const before = container.children[index] || null;
+      container.insertBefore(row, before);
+    } else if (container.children[index] !== row) {
+      container.insertBefore(row, container.children[index] || null);
+    }
+    patchRow(row, item);
+  });
+  if (!items.length && !container.querySelector(".muted")) {
+    container.innerHTML = "";
+  }
+}
+
+function paintSparkline(history) {
+  const host = $("ss-spark");
+  if (!host) return;
+  let svg = host.querySelector("svg.sparkline");
+  if (!svg) {
+    host.innerHTML = sparklineSvg(history);
+    return;
+  }
+  const values = (history || []).map((value) => Number(value) || 0);
+  let poly = svg.querySelector("polyline");
+  if (values.length < 2) {
+    if (poly) poly.remove();
+    return;
+  }
+  if (!poly) {
+    poly = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+    poly.setAttribute("fill", "none");
+    poly.setAttribute("stroke", "#FFB956");
+    poly.setAttribute("stroke-width", "2");
+    svg.appendChild(poly);
+  }
+  const max = Math.max(100, ...values);
+  const points = values.map((value, index) => {
+    const x = (index / (values.length - 1)) * 120;
+    const y = 34 - (value / max) * 30;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(" ");
+  if (poly.getAttribute("points") !== points) poly.setAttribute("points", points);
+}
+
+function hddStateLabel(hdd) {
+  if ((hdd.power_state || "") === "standby") return "🌙 Dormido";
+  if (hdd.temperature_c == null || hdd.temperature_c === "") return "Activo";
+  return `${hdd.temperature_c} °C`;
+}
+
+function fmtIoRate(bps) {
+  return `${((Number(bps) || 0) / 1e6).toFixed(1)} MB/s`;
+}
+
+function paintSystemStatus() {
+  const status = state.systemStatus;
+  if ($("system-status-glance")) $("system-status-glance").textContent = systemStatusGlance(status);
+  const screen = $("system-status-screen");
+  if (!screen || screen.classList.contains("hidden")) return;
+  ensureSystemStatusLayout();
+  if (!status) {
+    if ($("ss-loading")) $("ss-loading").classList.remove("hidden");
+    if ($("ss-grid")) $("ss-grid").classList.add("hidden");
+    return;
+  }
+  if ($("ss-loading")) $("ss-loading").classList.add("hidden");
+  if ($("ss-grid")) $("ss-grid").classList.remove("hidden");
+  const cpu = status.cpu || {};
+  const mem = status.memory || {};
+  const storage = status.storage || {};
+  const ramPct = mem.total_bytes ? Math.round((mem.used_bytes / mem.total_bytes) * 100) : 0;
+  const swapPct = mem.swap_total_bytes ? Math.round((mem.swap_used_bytes / mem.swap_total_bytes) * 100) : 0;
+  const diskPct = storage.total_bytes ? Math.round((storage.used_bytes / storage.total_bytes) * 100) : 0;
+  const temp = status.primary_temp_c;
+  setText("ss-cpu", `${Math.round(cpu.usage_percent || 0)}%`);
+  paintSparkline(cpu.history);
+  setText("ss-cpu-model", `${cpu.model || "CPU"} · ${cpu.core_count || 0} núcleos`);
+  setText("ss-cpu-load", `Carga ${Number((cpu.loadavg && cpu.loadavg["1m"]) || 0).toFixed(2)} · ${Number((cpu.loadavg && cpu.loadavg["5m"]) || 0).toFixed(2)} · ${Number((cpu.loadavg && cpu.loadavg["15m"]) || 0).toFixed(2)}`);
+  const cores = $("ss-cores");
+  if (cores) {
+    const values = cpu.cores || [];
+    while (cores.children.length > values.length) cores.lastElementChild.remove();
+    values.forEach((value, index) => {
+      let row = cores.children[index];
+      if (!row) {
+        row = document.createElement("div");
+        row.className = "core-row";
+        row.innerHTML = `<span>Núcleo ${index + 1}</span><div class="bar"><span></span></div><strong></strong>`;
+        cores.appendChild(row);
+      }
+      const bar = row.querySelector(".bar > span");
+      const label = row.querySelector("strong");
+      const width = `${Math.max(0, Math.min(100, value))}%`;
+      if (bar && bar.style.width !== width) bar.style.width = width;
+      if (label) label.textContent = `${Math.round(value)}%`;
+    });
+  }
+  setText("ss-ram", `RAM ${fmtBytes(mem.used_bytes)} usados · ${fmtBytes(mem.available_bytes)} disponibles · ${fmtBytes(mem.total_bytes)}`);
+  setBar("ss-ram-bar", ramPct);
+  setText("ss-cache", `Caché ${fmtBytes(mem.cached_bytes)}`);
+  setText("ss-swap", `Swap ${fmtBytes(mem.swap_used_bytes)} de ${fmtBytes(mem.swap_total_bytes)}`);
+  setBar("ss-swap-bar", swapPct);
+  const tempEl = $("ss-temp");
+  if (tempEl) {
+    tempEl.textContent = temp == null ? "—" : `${Number(temp).toFixed(1)} °C`;
+    tempEl.className = `temp-pill ${tempLevel(temp)}`;
+  }
+  setText("ss-temp-state", temp == null ? "Sin sensor principal" : `Estado ${tempLabel(temp)}`);
+  const sensors = $("ss-sensors");
+  if (sensors) {
+    const list = status.temperatures || [];
+    if (!list.length) {
+      sensors.querySelectorAll(".sensor-row").forEach((row) => row.remove());
+      if (!sensors.querySelector(":scope > .muted")) sensors.innerHTML = `<div class="muted">No hay sensores legibles.</div>`;
+    } else {
+      const emptySensors = sensors.querySelector(":scope > .muted");
+      if (emptySensors) emptySensors.remove();
+      syncKeyedRows(
+        sensors,
+        list,
+        (sensor) => sensor.name,
+        (sensor, key) => {
+          const row = document.createElement("div");
+          row.className = "sensor-row";
+          row.dataset.key = key;
+          row.innerHTML = `<span>${esc(sensor.name)}</span><strong class="temp-pill"></strong>`;
+          return row;
+        },
+        (row, sensor) => {
+          const pill = row.querySelector("strong");
+          if (!pill) return;
+          pill.textContent = `${Number(sensor.celsius).toFixed(1)} °C`;
+          pill.className = `temp-pill ${tempLevel(sensor.celsius)}`;
+        }
+      );
+    }
+  }
+  setText("ss-storage", `${storage.mount_point || "/"} · ${fmtBytes(storage.used_bytes)} usados · ${fmtBytes(storage.free_bytes)} libres · ${fmtBytes(storage.total_bytes)}`);
+  setBar("ss-storage-bar", diskPct);
+  const hdds = $("ss-hdds");
+  if (hdds) {
+    const list = status.hdds || [];
+    if (!list.length) {
+      hdds.querySelectorAll(".hdd-row").forEach((row) => row.remove());
+      if (!hdds.querySelector(":scope > .muted")) hdds.innerHTML = `<div class="muted">No hay discos conectados.</div>`;
+    } else {
+      const emptyHdds = hdds.querySelector(":scope > .muted");
+      if (emptyHdds) emptyHdds.remove();
+      syncKeyedRows(
+        hdds,
+        list,
+        (hdd) => hdd.id || hdd.label,
+        (hdd, key) => {
+          const row = document.createElement("article");
+          row.className = "hdd-row";
+          row.dataset.key = key;
+          row.innerHTML = `<div class="hdd-head"><strong data-hdd-label></strong><span class="muted" data-hdd-device></span><span class="temp-pill" data-hdd-state></span></div>
+            <div data-hdd-capacity></div><div class="bar"><span data-hdd-cap-bar></span></div>
+            <div class="muted" data-hdd-io></div><div class="bar"><span data-hdd-io-bar></span></div>`;
+          return row;
+        },
+        (row, hdd) => {
+          const sleeping = (hdd.power_state || "") === "standby";
+          row.querySelector("[data-hdd-label]").textContent = hdd.label || hdd.id || "Disco";
+          row.querySelector("[data-hdd-device]").textContent = hdd.device || "sin dispositivo";
+          const stateEl = row.querySelector("[data-hdd-state]");
+          stateEl.textContent = hddStateLabel(hdd);
+          stateEl.className = `temp-pill${sleeping ? " sleep" : ` ${tempLevel(hdd.temperature_c)}`}`;
+          const pct = Number(hdd.used_percent) || 0;
+          row.querySelector("[data-hdd-capacity]").textContent = hdd.total_bytes
+            ? `${fmtBytes(hdd.used_bytes)} / ${fmtBytes(hdd.total_bytes)} · ${Math.round(pct)}%`
+            : "Capacidad en caché pendiente";
+          const capBar = row.querySelector("[data-hdd-cap-bar]");
+          if (capBar) capBar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+          const util = Number(hdd.io_util_percent) || 0;
+          row.querySelector("[data-hdd-io]").textContent = `Actividad: ${Math.round(util)}% · Lectura: ${fmtIoRate(hdd.read_bytes_per_sec)} · Escritura: ${fmtIoRate(hdd.write_bytes_per_sec)}`;
+          const ioBar = row.querySelector("[data-hdd-io-bar]");
+          if (ioBar) ioBar.style.width = `${Math.max(0, Math.min(100, util))}%`;
+        }
+      );
+    }
+  }
+  setText("ss-uptime", formatUptime(status.uptime_secs));
+  setText("ss-host", `Host: ${status.hostname || "—"}`);
+  setText("ss-kernel", `Kernel: ${status.kernel || "—"}`);
+  setText("ss-arch", `Arquitectura: ${status.arch || "—"}`);
+  const wg = $("ss-wg");
+  if (wg) {
+    wg.textContent = status.wireguard_up ? "wg0 activo" : "wg0 apagado";
+    wg.classList.toggle("wg-up", !!status.wireguard_up);
+  }
 }
 
 function openSystemStatus() {
+  closeLiveUsers(false);
   state.systemStatusOpen = true;
   document.body.classList.add("system-status-open");
   $("system-status-screen").classList.remove("hidden");
+  ensureSystemStatusLayout();
   startSystemStatusPoll();
   paintSystemStatus();
+  try { $("system-status-back").focus(); } catch (_) {}
 }
 
 function closeSystemStatus(focusCard) {
@@ -4747,6 +4975,7 @@ function closeSystemStatus(focusCard) {
   if (screen) {
     screen.classList.add("hidden");
     screen.innerHTML = "";
+    delete screen.dataset.ready;
   }
   paintSystemStatus();
   if (focusCard && $("open-system-status")) $("open-system-status").focus();
@@ -4797,6 +5026,29 @@ function renderSettings() {
           <span class="material-symbols-rounded">chevron_right</span>
         </div>
       </button>
+      <button type="button" class="card system-status-card" id="open-live-users">
+        <div class="system-status-card-row">
+          <div>
+            <h3>Usuarios en vivo</h3>
+            <div class="muted" id="live-users-glance">Nadie conectado ahora</div>
+          </div>
+          <span class="material-symbols-rounded">chevron_right</span>
+        </div>
+      </button>
+      <section class="card" id="profile-card">
+        <h3>Perfil de usuario</h3>
+        <p class="muted">Cada perfil guarda su propio historial y el punto donde dejó un video.</p>
+        <label>Nombre
+          <input class="field" id="profile-name" value="${esc((state.userProfile && state.userProfile.name) || "")}">
+        </label>
+        <div class="row">
+          <button class="btn" type="button" id="profile-rename">Guardar nombre</button>
+          <button class="btn ghost" type="button" id="profile-create">Nuevo perfil</button>
+        </div>
+        <label>Cambiar de perfil
+          <select class="field" id="profile-switch">${((state.userProfiles || []).map((user) => `<option value="${esc(user.id)}" ${state.userProfile && state.userProfile.id === user.id ? "selected" : ""}>${esc(user.name)}</option>`).join(""))}</select>
+        </label>
+      </section>
       <section class="card">
         <h3>Subtítulos</h3>
         <label>Fuente
@@ -4914,7 +5166,12 @@ function renderSettings() {
   $("set-sub-bold").onchange = syncSettingsSubs;
   $("logout").onclick = logout;
   if ($("open-system-status")) $("open-system-status").onclick = () => openSystemStatus();
+  if ($("open-live-users")) $("open-live-users").onclick = () => openLiveUsers();
+  if ($("profile-rename")) $("profile-rename").onclick = () => renameCurrentProfile();
+  if ($("profile-create")) $("profile-create").onclick = () => createUserProfile();
+  if ($("profile-switch")) $("profile-switch").onchange = () => switchUserProfile($("profile-switch").value);
   paintSystemStatus();
+  refreshLiveUsersGlance();
 }
 
 async function switchDrive(source) {
@@ -5344,6 +5601,11 @@ function onAppPopState(ev) {
   }
   if (state.systemStatusOpen) {
     closeSystemStatus(true);
+    pushAppHistory({ tab: state.tab, path: state.nasPath || "" });
+    return;
+  }
+  if (state.liveUsersOpen) {
+    closeLiveUsers(true);
     pushAppHistory({ tab: state.tab, path: state.nasPath || "" });
     return;
   }
@@ -6317,6 +6579,10 @@ function onAppKeydown(ev) {
       closeSystemStatus(true);
       return;
     }
+    if (state.liveUsersOpen) {
+      closeLiveUsers(true);
+      return;
+    }
     if (state.nasSelected.size || state.nasSelecting) {
       clearNasSelection();
       return;
@@ -6356,6 +6622,10 @@ function handleAppBack() {
   }
   if (state.systemStatusOpen) {
     closeSystemStatus(true);
+    return;
+  }
+  if (state.liveUsersOpen) {
+    closeLiveUsers(true);
     return;
   }
   if (closeTopScreen()) return;
@@ -6413,6 +6683,8 @@ function spatialScope() {
   }
   const cast = $("cast-modal");
   if (cast && !cast.classList.contains("hidden")) return cast;
+  if (state.liveUsersOpen && $("live-users-screen")) return $("live-users-screen");
+  if (state.systemStatusOpen && $("system-status-screen")) return $("system-status-screen");
   return document;
 }
 
@@ -6688,6 +6960,455 @@ async function cancelPretranscode() {
   } catch (err) {
     toast(err.message);
   }
+}
+
+if ($("profile-pill")) $("profile-pill").onclick = () => setTab("ajustes");
+
+function clientId() {
+  let id = localStorage.getItem("kitsudrive.clientId");
+  if (!id) {
+    id = (crypto.randomUUID && crypto.randomUUID()) || `c-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    localStorage.setItem("kitsudrive.clientId", id);
+  }
+  return id;
+}
+
+function defaultProfileName() {
+  const ua = navigator.userAgent || "";
+  if (/Web0S|WebOS|LG Browser|NetCast/i.test(ua)) return "LG TV";
+  if (/iPad/i.test(ua) || (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1)) return "iPad";
+  if (/iPhone/i.test(ua)) return "iPhone";
+  if (/Android/i.test(ua)) return "Android";
+  return "PC";
+}
+
+function deviceLabel() {
+  const name = defaultProfileName();
+  const ua = navigator.userAgent || "";
+  if (/Firefox/i.test(ua)) return `${name} · Firefox`;
+  if (/Edg/i.test(ua)) return `${name} · Edge`;
+  if (/Chrome|Chromium|CriOS/i.test(ua)) return `${name} · Chromium`;
+  if (/Safari/i.test(ua)) return `${name} · Safari`;
+  return name;
+}
+
+function paintProfilePill() {
+  const pill = $("profile-pill");
+  if (pill) pill.textContent = (state.userProfile && state.userProfile.name) || "Perfil";
+}
+
+async function refreshUserHistory() {
+  if (!state.userProfile) return;
+  const data = await api(`/api/v1/users/${encodeURIComponent(state.userProfile.id)}/history`);
+  state.userProfile = data;
+  state.userHistory = data;
+  paintProfilePill();
+}
+
+async function startUserSession() {
+  const listed = await api(`/api/v1/users?client_id=${encodeURIComponent(clientId())}`);
+  state.userProfiles = listed.users || [];
+  let profile = listed.current;
+  const saved = localStorage.getItem("kitsudrive.userId");
+  if (!profile && saved) profile = state.userProfiles.find((user) => user.id === saved) || null;
+  if (!profile) {
+    profile = await api("/api/v1/users", { method: "POST", json: { name: defaultProfileName(), client_id: clientId() } });
+    localStorage.setItem("kitsudrive.userId", profile.id);
+  } else if (!(profile.client_ids || []).includes(clientId())) {
+    profile = await api(`/api/v1/users/${encodeURIComponent(profile.id)}`, { method: "PATCH", json: { client_id: clientId() } });
+  }
+  state.userProfile = profile;
+  localStorage.setItem("kitsudrive.userId", profile.id);
+  await refreshUserHistory();
+  const again = await api("/api/v1/users");
+  state.userProfiles = again.users || [];
+  startPresenceLoop();
+  if (state.tab === "nas") renderNas();
+  if (state.tab === "ajustes") renderSettings();
+}
+
+async function renameCurrentProfile() {
+  if (!state.userProfile) return;
+  const name = ($("profile-name") && $("profile-name").value.trim()) || "";
+  try {
+    state.userProfile = await api(`/api/v1/users/${encodeURIComponent(state.userProfile.id)}`, { method: "PATCH", json: { name } });
+    toast("Perfil actualizado");
+    await startUserSession();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function createUserProfile() {
+  const typed = ($("profile-name") && $("profile-name").value.trim()) || "";
+  const current = (state.userProfile && state.userProfile.name) || "";
+  const name = typed && typed !== current ? typed : `Perfil ${(state.userProfiles || []).length + 1}`;
+  try {
+    const profile = await api("/api/v1/users", { method: "POST", json: { name, client_id: clientId() } });
+    localStorage.setItem("kitsudrive.userId", profile.id);
+    toast(`Perfil ${profile.name}`);
+    await startUserSession();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function switchUserProfile(id) {
+  if (!id) return;
+  try {
+    state.userProfile = await api(`/api/v1/users/${encodeURIComponent(id)}`, { method: "PATCH", json: { client_id: clientId() } });
+    localStorage.setItem("kitsudrive.userId", id);
+    await refreshUserHistory();
+    const listed = await api("/api/v1/users");
+    state.userProfiles = listed.users || [];
+    toast(`Ahora usas ${state.userProfile.name}`);
+    if (state.tab === "nas") renderNas();
+    if (state.tab === "ajustes") renderSettings();
+    sendPresenceHeartbeat();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function recordFolderVisit(path) {
+  if (!state.userProfile || !path || nasIsOffline()) return;
+  const driveId = path.split("/")[0] || "";
+  const folderName = path.split("/").filter(Boolean).pop() || driveId;
+  api(`/api/v1/users/${encodeURIComponent(state.userProfile.id)}/history/folder`, {
+    method: "POST",
+    json: {
+      drive_id: driveId,
+      drive_label: driveLabel(driveId),
+      path,
+      folder_name: folderName,
+    },
+  }).then((data) => {
+    state.userHistory = data;
+    state.userProfile = data;
+  }).catch(() => {});
+}
+
+function playbackMark(path) {
+  const marks = (state.userHistory && state.userHistory.playback) || [];
+  return marks.find((item) => item.path === path) || null;
+}
+
+function resumeHintHtml(entry) {
+  if (!entry || entry.is_dir || mediaKind(entry.name) !== "video") return "";
+  const mark = playbackMark(entry.path);
+  if (!mark || !(mark.position_sec > 5)) return "";
+  const pct = mark.duration_sec > 0 ? Math.max(2, Math.min(100, (mark.position_sec / mark.duration_sec) * 100)) : 8;
+  return `<div class="file-resume"><div class="resume-bar" aria-hidden="true"><span style="width:${pct}%"></span></div><span class="resume-hint">Reanudar ${esc(formatPlayerTime(mark.position_sec))}</span></div>`;
+}
+
+function applySavedResume(path, name) {
+  const hint = $("player-resume-hint");
+  const mark = playbackMark(path);
+  state.playerResumeFromStart = false;
+  const nearEnd = mark && mark.duration_sec > 0 && (mark.duration_sec - mark.position_sec < 8 || mark.position_sec / mark.duration_sec > 0.95);
+  if (!mark || !(mark.position_sec > 5) || nearEnd) {
+    if (hint) hint.classList.add("hidden");
+    return;
+  }
+  state.playerStart = mark.position_sec;
+  updatePlayerClock(mark.position_sec);
+  if ($("player-setup-bar")) $("player-setup-bar").value = String(Math.floor(mark.position_sec));
+  if (!hint) return;
+  hint.classList.remove("hidden");
+  hint.innerHTML = `Reanudar ${esc(name)} desde ${esc(formatPlayerTime(mark.position_sec))}${mark.duration_sec ? ` / ${esc(formatPlayerTime(mark.duration_sec))}` : ""} · <button type="button" class="btn small ghost" id="player-resume-start">Desde el inicio</button>`;
+  if ($("player-resume-start")) $("player-resume-start").onclick = () => {
+    state.playerStart = 0;
+    state.playerResumeFromStart = true;
+    updatePlayerClock(0);
+    hint.classList.add("hidden");
+  };
+}
+
+function savePlaybackProgress(force, forcedPosition) {
+  if (!state.userProfile || !state.playerPath || mediaKind(state.playerName || "") !== "video") return;
+  if (!state.playerStarted && !force) return;
+  let position = Number.isFinite(forcedPosition) ? forcedPosition : (state.playerStarted ? playerRealTime() : (state.playerLastPosition || 0));
+  if (position < 1 && (state.playerLastPosition || 0) > 1) position = state.playerLastPosition;
+  if (!state.playerStarted && position < 1) return;
+  if (position > 0) state.playerLastPosition = position;
+  const duration = playerDuration();
+  if (!force && state.playerLastSave && Date.now() - state.playerLastSave < 8000) return;
+  state.playerLastSave = Date.now();
+  api(`/api/v1/users/${encodeURIComponent(state.userProfile.id)}/history/playback`, {
+    method: "POST",
+    json: {
+      drive_id: (state.playerPath.split("/")[0] || ""),
+      path: state.playerPath,
+      file_name: state.playerName,
+      position_sec: position,
+      duration_sec: duration,
+    },
+  }).then(() => refreshUserHistory()).then(() => {
+    if (state.tab === "nas" && state.nasPath) renderNasList();
+  }).catch(() => {});
+}
+
+function relativeVisit(ts) {
+  const delta = Math.max(0, Math.floor(Date.now() / 1000) - Number(ts || 0));
+  if (delta < 60) return "hace un momento";
+  if (delta < 3600) return `hace ${Math.floor(delta / 60)} min`;
+  if (delta < 86400) return `hace ${Math.floor(delta / 3600)} h`;
+  return `hace ${Math.floor(delta / 86400)} d`;
+}
+
+function lastPlaybackMark() {
+  const history = state.userHistory || {};
+  const last = history.last_location || {};
+  const marks = history.playback || [];
+  if (!last.last_file) return null;
+  const full = last.path ? `${last.path}/${last.last_file}` : last.last_file;
+  return marks.find((item) => item.path === full) || marks.find((item) => item.file_name === last.last_file && (!last.path || item.path.startsWith(`${last.path}/`))) || null;
+}
+
+function renderNasHistory() {
+  const root = $("tab-nas");
+  if (!root || state.nasPath) return;
+  const history = state.userHistory || {};
+  const folders = history.folders || [];
+  const last = history.last_location || {};
+  const lastMark = lastPlaybackMark();
+  const open = state.historyOpen !== false;
+  const visible = state.historyShowAll ? folders : folders.slice(0, 8);
+  const panel = document.createElement("section");
+  panel.className = "history-panel";
+  panel.id = "nas-history";
+  const continueHtml = last.path ? `<button type="button" class="continue-card" id="history-continue">
+      <strong>Continuar donde te quedaste</strong>
+      <span>${esc(last.last_file || last.path.split("/").filter(Boolean).pop() || last.path)}</span>
+      ${lastMark && lastMark.position_sec > 5 ? `<div class="resume-bar"><span style="width:${lastMark.duration_sec ? Math.min(100, (lastMark.position_sec / lastMark.duration_sec) * 100) : 8}%"></span></div><span class="muted">${esc(formatPlayerTime(lastMark.position_sec))}${lastMark.duration_sec ? ` / ${esc(formatPlayerTime(lastMark.duration_sec))}` : ""}</span>` : `<span class="muted">${esc(last.path)}</span>`}
+    </button>` : "";
+  panel.innerHTML = `<div class="history-head"><h2>Historial</h2><div class="row"><button type="button" class="btn small ghost" id="history-toggle">${open ? "Ocultar" : "Mostrar"}</button>${folders.length || last.path ? `<button type="button" class="btn small ghost" id="history-clear">Borrar historial</button>` : ""}</div></div>
+    ${open ? `${continueHtml}${visible.map((item) => `<div class="history-row"><button type="button" class="history-item" data-history-path="${esc(item.path)}"><span class="history-badge">${esc(item.drive_label || item.drive_id)}</span> <strong>${esc(item.folder_name || item.path)}</strong><div class="muted">${esc(relativeVisit(item.last_visited_at))}</div></button><button type="button" class="icon-btn" data-history-remove="${esc(item.path)}" aria-label="Quitar ${esc(item.folder_name || item.path)}"><span class="material-symbols-rounded">close</span></button></div>`).join("") || `<div class="muted">Todavía no hay carpetas en este perfil.</div>`}${folders.length > 8 ? `<button type="button" class="btn small ghost" id="history-more">${state.historyShowAll ? "Ver menos" : "Ver más"}</button>` : ""}` : continueHtml}`;
+  root.appendChild(panel);
+  if ($("history-toggle")) $("history-toggle").onclick = () => { state.historyOpen = !open; renderNas(); };
+  if ($("history-clear")) $("history-clear").onclick = () => clearUserHistory();
+  if ($("history-continue")) $("history-continue").onclick = () => continueWhereLeftOff();
+  if ($("history-more")) $("history-more").onclick = () => { state.historyShowAll = !state.historyShowAll; renderNas(); };
+  panel.querySelectorAll("[data-history-path]").forEach((btn) => { btn.onclick = () => openNas(btn.dataset.historyPath); });
+  panel.querySelectorAll("[data-history-remove]").forEach((btn) => {
+    btn.onclick = async () => {
+      await api(`/api/v1/users/${encodeURIComponent(state.userProfile.id)}/history/folder?path=${encodeURIComponent(btn.dataset.historyRemove)}`, { method: "DELETE" });
+      await refreshUserHistory();
+      renderNas();
+    };
+  });
+}
+
+async function continueWhereLeftOff() {
+  const last = (state.userHistory && state.userHistory.last_location) || {};
+  if (!last.path) return;
+  await openNas(last.path);
+  if (last.last_file) {
+    const full = `${last.path}/${last.last_file}`;
+    const entry = ((state.nas && state.nas.entries) || []).find((item) => item.path === full || item.name === last.last_file);
+    if (entry) playMedia(entry.path, entry.name);
+  }
+}
+
+async function clearUserHistory() {
+  if (!state.userProfile) return;
+  if (!(await askConfirm("Borrar historial", "Se borrará el historial y los puntos de reproducción de este perfil.", []))) return;
+  await api(`/api/v1/users/${encodeURIComponent(state.userProfile.id)}/history`, { method: "DELETE" });
+  await refreshUserHistory();
+  renderNas();
+}
+
+function presenceState() {
+  const playerOpen = $("player") && !$("player").classList.contains("hidden");
+  const video = $("player-video");
+  if (playerOpen && state.playerStarted && video && !video.paused) return "streaming";
+  if (playerOpen && state.playerStarted) return "paused";
+  return "browsing";
+}
+
+function presencePayload(leaving) {
+  const section = ({ nas: "Archivos", drives: "Cloud", colas: "Descargas", actividad: "Actividad", ajustes: "Ajustes" })[state.tab] || state.tab;
+  return {
+    client_id: clientId(),
+    user_id: (state.userProfile && state.userProfile.id) || "",
+    user_name: (state.userProfile && state.userProfile.name) || defaultProfileName(),
+    device_label: deviceLabel(),
+    state: leaving ? "browsing" : presenceState(),
+    section,
+    current_path: state.tab === "nas" ? (state.nasPath || "") : "",
+    media_title: presenceState() === "browsing" ? "" : (state.playerName || ""),
+    media_path: presenceState() === "browsing" ? "" : (state.playerPath || ""),
+    position_sec: state.playerStarted ? playerRealTime() : 0,
+    duration_sec: playerDuration(),
+    stream_mode: presenceState() === "browsing" ? "" : playbackModeLabel(),
+  };
+}
+
+function sendPresenceHeartbeat(leaving) {
+  if (!state.token) return;
+  const body = JSON.stringify(presencePayload(!!leaving));
+  if (leaving && navigator.sendBeacon) {
+    const blob = new Blob([body], { type: "application/json" });
+    navigator.sendBeacon(`/api/v1/presence/heartbeat?token=${encodeURIComponent(state.token)}`, blob);
+  }
+  fetch("/api/v1/presence/heartbeat", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${state.token}`, "Content-Type": "application/json" },
+    body,
+    keepalive: true,
+  }).catch(() => {});
+}
+
+function startPresenceLoop() {
+  if (state.presenceTimer) return;
+  sendPresenceHeartbeat();
+  state.presenceTimer = setInterval(() => {
+    sendPresenceHeartbeat();
+    if (presenceState() === "streaming") savePlaybackProgress(false);
+  }, 5000);
+  window.addEventListener("pagehide", () => sendPresenceHeartbeat(true));
+  window.addEventListener("beforeunload", () => sendPresenceHeartbeat(true));
+}
+
+async function refreshLiveUsersGlance() {
+  try {
+    const data = await api("/api/v1/presence/live");
+    state.liveUsers = data;
+    if ($("live-users-glance")) {
+      $("live-users-glance").innerHTML = data.total_count
+        ? `<span class="live-dot stream"></span>${data.streaming_count} streameando · <span class="live-dot browse"></span>${data.browsing_count} navegando`
+        : "Nadie conectado ahora";
+    }
+    if (state.liveUsersOpen) paintLiveUsers();
+  } catch (_) {}
+}
+
+function startLiveUsersGlancePoll() {
+  if (state.liveUsersGlanceTimer) return;
+  state.liveUsersGlanceTimer = setInterval(() => {
+    if (state.tab === "ajustes") refreshLiveUsersGlance();
+  }, 2000);
+}
+
+function stopLiveUsersGlancePoll() {
+  clearInterval(state.liveUsersGlanceTimer);
+  state.liveUsersGlanceTimer = null;
+}
+
+function openLiveUsers() {
+  closeSystemStatus(false);
+  state.liveUsersOpen = true;
+  document.body.classList.add("system-status-open");
+  $("live-users-screen").classList.remove("hidden");
+  ensureLiveUsersLayout();
+  paintLiveUsers();
+  clearInterval(state.liveUsersTimer);
+  state.liveUsersTimer = setInterval(refreshLiveUsersGlance, 2000);
+  refreshLiveUsersGlance();
+  try { $("live-users-back").focus(); } catch (_) {}
+}
+
+function closeLiveUsers(focusCard) {
+  state.liveUsersOpen = false;
+  clearInterval(state.liveUsersTimer);
+  state.liveUsersTimer = null;
+  document.body.classList.remove("system-status-open");
+  const screen = $("live-users-screen");
+  if (screen) {
+    screen.classList.add("hidden");
+    screen.innerHTML = "";
+    delete screen.dataset.ready;
+  }
+  if (focusCard && $("open-live-users")) $("open-live-users").focus();
+}
+
+function ensureLiveUsersLayout() {
+  const screen = $("live-users-screen");
+  if (!screen || screen.dataset.ready === "1") return screen;
+  screen.innerHTML = `<div class="row system-status-head">
+      <button type="button" class="icon-btn" id="live-users-back" aria-label="Atrás"><span class="material-symbols-rounded">arrow_back</span></button>
+      <h2 style="margin:0">Usuarios en vivo</h2>
+    </div>
+    <div class="live-pills">
+      <div class="live-pill stream"><span class="live-dot stream"></span><span id="live-stream-count">Streameando ahora · 0</span></div>
+      <div class="live-pill browse"><span class="live-dot browse"></span><span id="live-browse-count">Solo navegando · 0</span></div>
+    </div>
+    <h3><span class="material-symbols-rounded">play_arrow</span> Streameando</h3>
+    <div class="live-users-list" id="live-stream-list"><div class="muted">Nadie está reproduciendo ahora.</div></div>
+    <h3><span class="material-symbols-rounded">visibility</span> Solo navegando</h3>
+    <div class="live-users-list" id="live-browse-list"><div class="muted">Nadie más está navegando.</div></div>`;
+  screen.dataset.ready = "1";
+  $("live-users-back").onclick = () => closeLiveUsers(true);
+  return screen;
+}
+
+function liveUserKey(user) {
+  return user.client_id || `${user.ip || "ip"}:${user.user_name || "user"}`;
+}
+
+function patchLiveUserCard(row, user, stream) {
+  const pct = user.duration_sec > 0 ? Math.min(100, (user.position_sec / user.duration_sec) * 100) : 0;
+  const name = row.querySelector("[data-live-name]");
+  const meta = row.querySelector("[data-live-meta]");
+  const detail = row.querySelector("[data-live-detail]");
+  const extra = row.querySelector("[data-live-extra]");
+  const bar = row.querySelector("[data-live-bar]");
+  const barWrap = row.querySelector(".resume-bar");
+  if (name) name.textContent = user.user_name || "Invitado";
+  if (meta) meta.textContent = `${user.device_label || "Dispositivo"} · ${user.ip || "sin IP"}`;
+  if (stream) {
+    if (detail) detail.textContent = user.media_title || "Video";
+    if (barWrap) barWrap.classList.remove("hidden");
+    if (bar) bar.style.width = `${pct}%`;
+    if (extra) extra.textContent = `${formatPlayerTime(user.position_sec || 0)}${user.duration_sec ? ` / ${formatPlayerTime(user.duration_sec)}` : ""} · ${user.stream_mode || "Directo"}${user.state === "paused" ? " · En pausa" : ""}`;
+  } else {
+    if (detail) detail.textContent = `${user.section || "App"}${user.current_path ? ` · /${user.current_path}` : ""}`;
+    if (barWrap) barWrap.classList.add("hidden");
+    if (extra) extra.textContent = relativeVisit(user.last_seen);
+  }
+}
+
+function syncLiveUserList(container, users, stream, emptyText) {
+  if (!container) return;
+  if (!users.length) {
+    if (container.dataset.empty !== "1") {
+      container.innerHTML = `<div class="muted">${emptyText}</div>`;
+      container.dataset.empty = "1";
+    }
+    return;
+  }
+  container.querySelectorAll(":scope > .muted").forEach((el) => el.remove());
+  container.dataset.empty = "0";
+  syncKeyedRows(
+    container,
+    users,
+    liveUserKey,
+    (user, key) => {
+      const row = document.createElement("article");
+      row.className = "card live-user";
+      row.tabIndex = 0;
+      row.dataset.key = key;
+      row.innerHTML = `<strong data-live-name></strong>
+        <div class="muted" data-live-meta></div>
+        <div data-live-detail></div>
+        <div class="resume-bar${stream ? "" : " hidden"}"><span data-live-bar></span></div>
+        <div class="muted" data-live-extra></div>`;
+      return row;
+    },
+    (row, user) => patchLiveUserCard(row, user, stream)
+  );
+}
+
+function paintLiveUsers() {
+  const screen = $("live-users-screen");
+  if (!screen || screen.classList.contains("hidden")) return;
+  ensureLiveUsersLayout();
+  const data = state.liveUsers || { users: [], streaming_count: 0, browsing_count: 0 };
+  const users = data.users || [];
+  setText("live-stream-count", `Streameando ahora · ${data.streaming_count || 0}`);
+  setText("live-browse-count", `Solo navegando · ${data.browsing_count || 0}`);
+  syncLiveUserList($("live-stream-list"), users.filter((user) => user.streaming), true, "Nadie está reproduciendo ahora.");
+  syncLiveUserList($("live-browse-list"), users.filter((user) => !user.streaming), false, "Nadie más está navegando.");
 }
 
 boot();

@@ -10,7 +10,7 @@ async fn spawn() -> (String, String, tempfile::TempDir) {
     let paths = StorePaths::from_root(dir.path().join("store"));
     paths.ensure_dirs().unwrap();
     let nas = dir.path().join("hdds");
-    fs::create_dir_all(&nas).unwrap();
+    fs::create_dir_all(nas.join("disco1")).unwrap();
     let manager = DownloadManager::new(paths.clone(), true, tokio::runtime::Handle::current());
     let token = "token-system-status".to_string();
     let state = ServerState::new(paths, manager, nas, token.clone());
@@ -74,5 +74,19 @@ async fn estado_del_mini_pc_lee_cpu_ram_y_disco() {
     assert!(status["kernel"].as_str().unwrap_or("").len() > 0, "{status}");
     assert!(status["arch"].as_str().unwrap_or("").len() > 0, "{status}");
     assert!(status.get("wireguard_up").and_then(Value::as_bool).is_some());
+    let hdds = status["hdds"].as_array().expect("hdds");
+    assert!(!hdds.is_empty(), "{status}");
+    let hdd = &hdds[0];
+    assert_eq!(hdd["id"], "disco1");
+    assert!(hdd["label"].as_str().unwrap_or("").len() > 0, "{hdd}");
+    assert!(hdd["used_bytes"].as_u64().is_some(), "{hdd}");
+    assert!(hdd["free_bytes"].as_u64().is_some(), "{hdd}");
+    assert!(hdd["total_bytes"].as_u64().unwrap_or(0) > 0, "{hdd}");
+    assert!(hdd["used_percent"].as_f64().unwrap_or(-1.0) >= 0.0, "{hdd}");
+    assert!(hdd["read_bytes_per_sec"].as_f64().is_some(), "{hdd}");
+    assert!(hdd["write_bytes_per_sec"].as_f64().is_some(), "{hdd}");
+    assert!(hdd["io_util_percent"].as_f64().unwrap_or(-1.0) >= 0.0, "{hdd}");
+    assert!(hdd["power_state"].as_str().unwrap_or("").len() > 0, "{hdd}");
+    assert!(hdd.get("temperature_c").is_some(), "{hdd}");
     let _ = first;
 }

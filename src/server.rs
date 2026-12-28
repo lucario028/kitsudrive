@@ -15,6 +15,8 @@ use crate::kumoyami::{
 };
 use crate::media::{self, StreamMode};
 use crate::pair::{PairHub, PollResult};
+use crate::presence::{PresenceBeat, PresenceHub};
+use crate::users::UserStore;
 use crate::models::{
     AppConfig, AuthMode, ConnectionProfile, DownloadQueue, RemoteEntry, SourceKind,
 };
@@ -97,6 +99,8 @@ pub struct ServerState {
     kumo_poll_gen: Arc<AtomicU64>,
     pub cast: Arc<CastHub>,
     pub catalog: Arc<DriveCatalog>,
+    pub users: Arc<UserStore>,
+    pub presence: Arc<PresenceHub>,
 }
 
 #[derive(Clone)]
@@ -129,6 +133,7 @@ impl ServerState {
         let pretranscode_dir = paths.data_dir.join("pretranscode");
         let catalog = DriveCatalog::open(&paths.config_dir, nas_root.clone());
         catalog.start();
+        let users = Arc::new(UserStore::open(&paths.config_dir));
         Arc::new(Self {
             paths,
             manager,
@@ -147,6 +152,8 @@ impl ServerState {
             kumo_poll_gen: Arc::new(AtomicU64::new(0)),
             cast: CastHub::new(),
             catalog,
+            users,
+            presence: Arc::new(PresenceHub::new()),
         })
     }
 
@@ -411,6 +418,13 @@ pub fn router(state: Arc<ServerState>) -> Router {
         )
         .route("/api/v1/events", get(events))
         .route("/api/v1/space", get(space_projection))
+        .route("/api/v1/users", get(users_list).post(users_create))
+        .route("/api/v1/users/:id", patch(users_patch))
+        .route("/api/v1/users/:id/history", get(users_history).delete(users_history_clear))
+        .route("/api/v1/users/:id/history/folder", post(users_history_folder).delete(users_history_folder_delete))
+        .route("/api/v1/users/:id/history/playback", post(users_history_playback))
+        .route("/api/v1/presence/heartbeat", post(presence_heartbeat))
+        .route("/api/v1/presence/live", get(presence_live))
         .route("/api/v1/settings", get(settings_get).patch(settings_patch))
         .route(
             "/api/v1/archive-passwords",
@@ -436,6 +450,14 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/openapi.json", get(openapi))
         .route("/api/v1/nas/file", get(nas_file))
+        .route("/api/users", get(users_list).post(users_create))
+        .route("/api/users/:id", patch(users_patch))
+        .route("/api/users/:id/history", get(users_history).delete(users_history_clear))
+        .route("/api/users/:id/history/folder", post(users_history_folder).delete(users_history_folder_delete))
+        .route("/api/users/:id/history/playback", post(users_history_playback))
+        .route("/api/presence/heartbeat", post(presence_heartbeat))
+        .route("/api/presence/live", get(presence_live))
+        .route("/api/system/status", get(system_status_alias))
         .route("/api/v1/nas/media/subtitle", get(nas_media_subtitle))
         .route("/api/v1/nas/media/stream", get(nas_media_stream))
         .route(
@@ -457,7 +479,72 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .merge(api)
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn(cors))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            observe_media_streams,
+        ))
         .with_state(state)
+}
+
+async fn observe_media_streams(
+    State(state): State<Arc<ServerState>>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().unwrap_or("").to_string();
+    let range = req.headers().contains_key(header::RANGE);
+    if let Some(kind) = stream_request_kind(&path, &query, range) {
+        let ip = connect
+            .map(|ConnectInfo(addr)| addr.ip().to_string())
+            .unwrap_or_default();
+        let media = query_value(&query, "path").unwrap_or_default();
+        state.presence.note_stream(&ip, &media, kind);
+    }
+    next.run(req).await
+}
+
+fn stream_request_kind(path: &str, query: &str, range: bool) -> Option<&'static str> {
+    if path.starts_with("/api/v1/stream/hls/") {
+        return Some("HLS");
+    }
+    if path.starts_with("/api/v1/cast/stream/") {
+        return Some("Cast");
+    }
+    if path == "/api/v1/nas/media/stream" || path.starts_with("/api/v1/stream/pretranscode/") {
+        let mode = query_value(query, "mode").unwrap_or_default();
+        return Some(if mode == "direct" || mode == "directo" {
+            "Directo"
+        } else {
+            "Remux"
+        });
+    }
+    if path == "/api/v1/nas/file" && range {
+        let media = query_value(query, "path").unwrap_or_default().to_ascii_lowercase();
+        if media.ends_with(".mp4")
+            || media.ends_with(".mkv")
+            || media.ends_with(".webm")
+            || media.ends_with(".mov")
+            || media.ends_with(".m4v")
+            || media.ends_with(".avi")
+            || media.ends_with(".ts")
+        {
+            return Some("Directo");
+        }
+    }
+    None
+}
+
+fn query_value(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let mut parts = pair.splitn(2, '=');
+        if parts.next() == Some(key) {
+            let raw = parts.next().unwrap_or("");
+            return Some(urlencoding::decode(raw).unwrap_or_else(|_| raw.into()).into_owned());
+        }
+    }
+    None
 }
 
 async fn cors(req: Request<Body>, next: Next) -> Response {
@@ -497,7 +584,21 @@ async fn require_bearer(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    if bearer_ok(&state.token, req.headers(), None) {
+    let query_token = req.uri().query().and_then(|query| {
+        query.split('&').find_map(|pair| {
+            let mut parts = pair.splitn(2, '=');
+            if parts.next() == Some("token") {
+                parts.next().map(|value| {
+                    urlencoding::decode(value)
+                        .unwrap_or_else(|_| value.into())
+                        .into_owned()
+                })
+            } else {
+                None
+            }
+        })
+    });
+    if bearer_ok(&state.token, req.headers(), query_token.as_deref()) {
         next.run(req).await
     } else {
         ApiError::unauthorized().into_response()
@@ -934,10 +1035,252 @@ async fn nas_list(
     })))
 }
 
-async fn system_status() -> Json<Value> {
-    let status = tokio::task::spawn_blocking(crate::system_status::read_status)
-        .await
-        .unwrap_or_else(|_| crate::system_status::read_status());
+fn request_authorized(state: &ServerState, headers: &HeaderMap, token: Option<&str>) -> bool {
+    bearer_ok(&state.token, headers, token)
+}
+
+#[derive(Deserialize)]
+struct UsersQuery {
+    client_id: Option<String>,
+    token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UserWriteBody {
+    name: Option<String>,
+    client_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FolderHistoryBody {
+    drive_id: Option<String>,
+    drive_label: Option<String>,
+    path: String,
+    folder_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PlaybackHistoryBody {
+    drive_id: Option<String>,
+    path: String,
+    file_name: Option<String>,
+    position_sec: Option<f64>,
+    duration_sec: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct HistoryDeleteQuery {
+    path: Option<String>,
+    token: Option<String>,
+}
+
+fn user_json(user: &crate::users::UserProfile) -> Value {
+    let mut playback: Vec<_> = user.playback.values().cloned().collect();
+    playback.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    json!({
+        "id": user.id,
+        "name": user.name,
+        "client_ids": user.client_ids,
+        "created_at": user.created_at,
+        "updated_at": user.updated_at,
+        "last_location": user.last_location,
+        "folders": user.folders,
+        "playback": playback,
+    })
+}
+
+async fn users_list(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<UsersQuery>,
+) -> ApiResult<Json<Value>> {
+    if !request_authorized(&state, &headers, query.token.as_deref()) {
+        return Err(ApiError::unauthorized());
+    }
+    let users = state.users.list();
+    let current = query
+        .client_id
+        .as_deref()
+        .and_then(|client| state.users.find_by_client(client));
+    Ok(Json(json!({
+        "users": users.iter().map(user_json).collect::<Vec<_>>(),
+        "current": current.as_ref().map(user_json),
+    })))
+}
+
+async fn users_create(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<UsersQuery>,
+    Json(body): Json<UserWriteBody>,
+) -> ApiResult<Json<Value>> {
+    if !request_authorized(&state, &headers, query.token.as_deref()) {
+        return Err(ApiError::unauthorized());
+    }
+    let name = body.name.as_deref().unwrap_or("Invitado");
+    let client = body
+        .client_id
+        .as_deref()
+        .or(query.client_id.as_deref())
+        .unwrap_or("");
+    let user = state.users.create(name, client).map_err(ApiError::bad)?;
+    Ok(Json(user_json(&user)))
+}
+
+async fn users_patch(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<UsersQuery>,
+    Json(body): Json<UserWriteBody>,
+) -> ApiResult<Json<Value>> {
+    if !request_authorized(&state, &headers, query.token.as_deref()) {
+        return Err(ApiError::unauthorized());
+    }
+    let user = state
+        .users
+        .update(&id, body.name.as_deref(), body.client_id.as_deref())
+        .map_err(ApiError::bad)?;
+    Ok(Json(user_json(&user)))
+}
+
+async fn users_history(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<UsersQuery>,
+) -> ApiResult<Json<Value>> {
+    if !request_authorized(&state, &headers, query.token.as_deref()) {
+        return Err(ApiError::unauthorized());
+    }
+    let user = state
+        .users
+        .get(&id)
+        .ok_or_else(|| ApiError::not_found("No existe ese perfil"))?;
+    Ok(Json(user_json(&user)))
+}
+
+async fn users_history_folder(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<UsersQuery>,
+    Json(body): Json<FolderHistoryBody>,
+) -> ApiResult<Json<Value>> {
+    if !request_authorized(&state, &headers, query.token.as_deref()) {
+        return Err(ApiError::unauthorized());
+    }
+    let user = state
+        .users
+        .record_folder(
+            &id,
+            body.drive_id.as_deref().unwrap_or(""),
+            body.drive_label.as_deref().unwrap_or(""),
+            &body.path,
+            body.folder_name.as_deref().unwrap_or(""),
+        )
+        .map_err(ApiError::bad)?;
+    Ok(Json(user_json(&user)))
+}
+
+async fn users_history_folder_delete(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<HistoryDeleteQuery>,
+) -> ApiResult<Json<Value>> {
+    if !request_authorized(&state, &headers, query.token.as_deref()) {
+        return Err(ApiError::unauthorized());
+    }
+    let path = query.path.as_deref().unwrap_or("");
+    let user = state.users.remove_folder(&id, path).map_err(ApiError::bad)?;
+    Ok(Json(user_json(&user)))
+}
+
+async fn users_history_playback(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<UsersQuery>,
+    Json(body): Json<PlaybackHistoryBody>,
+) -> ApiResult<Json<Value>> {
+    if !request_authorized(&state, &headers, query.token.as_deref()) {
+        return Err(ApiError::unauthorized());
+    }
+    let mark = state
+        .users
+        .record_playback(
+            &id,
+            body.drive_id.as_deref().unwrap_or(""),
+            &body.path,
+            body.file_name.as_deref().unwrap_or(""),
+            body.position_sec.unwrap_or(0.0),
+            body.duration_sec.unwrap_or(0.0),
+        )
+        .map_err(ApiError::bad)?;
+    Ok(Json(json!(mark)))
+}
+
+async fn users_history_clear(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<UsersQuery>,
+) -> ApiResult<Json<Value>> {
+    if !request_authorized(&state, &headers, query.token.as_deref()) {
+        return Err(ApiError::unauthorized());
+    }
+    let user = state.users.clear_history(&id).map_err(ApiError::bad)?;
+    Ok(Json(user_json(&user)))
+}
+
+async fn presence_heartbeat(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    Query(query): Query<UsersQuery>,
+    Json(body): Json<PresenceBeat>,
+) -> ApiResult<Json<Value>> {
+    if !request_authorized(&state, &headers, query.token.as_deref()) {
+        return Err(ApiError::unauthorized());
+    }
+    let ip = connect
+        .map(|ConnectInfo(addr)| addr.ip().to_string())
+        .unwrap_or_default();
+    state.presence.heartbeat(body, &ip);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn presence_live(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<UsersQuery>,
+) -> ApiResult<Json<Value>> {
+    if !request_authorized(&state, &headers, query.token.as_deref()) {
+        return Err(ApiError::unauthorized());
+    }
+    Ok(Json(state.presence.snapshot()))
+}
+
+async fn system_status_alias(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<UsersQuery>,
+) -> ApiResult<Json<Value>> {
+    if !request_authorized(&state, &headers, query.token.as_deref()) {
+        return Err(ApiError::unauthorized());
+    }
+    Ok(system_status(State(state)).await)
+}
+
+async fn system_status(State(state): State<Arc<ServerState>>) -> Json<Value> {
+    let root = state.nas_root.clone();
+    let status = tokio::task::spawn_blocking({
+        let root = root.clone();
+        move || crate::system_status::read_status_for(&root)
+    })
+    .await
+    .unwrap_or_else(|_| crate::system_status::read_status_for(&root));
     Json(json!(status))
 }
 

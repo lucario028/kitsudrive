@@ -19,6 +19,7 @@ pub mod mounts;
 pub mod nas_fs;
 pub mod nas_jobs;
 pub mod pair;
+pub mod presence;
 pub mod pretranscode;
 pub mod openlist;
 pub mod persist;
@@ -27,6 +28,7 @@ pub mod server;
 pub mod sessions;
 pub mod space;
 pub mod system_status;
+pub mod users;
 pub mod vault;
 
 pub use engine::DownloadManager;

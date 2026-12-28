@@ -66,6 +66,7 @@
           <button type="button" class="icon-btn hidden" id="cloud-link-btn" aria-label="Abrir enlace compartido" title="Abrir enlace"><span class="material-symbols-rounded">add</span></button>
           <button type="button" class="icon-btn hidden" id="view-toggle" aria-label="Cambiar vista"><span class="material-symbols-rounded">grid_view</span></button>
           <button type="button" class="icon-btn hidden" id="sort-toggle" aria-label="Ordenar"><span class="material-symbols-rounded">sort</span></button>
+          <button type="button" class="profile-pill" id="profile-pill" aria-label="Perfil de usuario">Perfil</button>
         </div>
         <nav class="nav-desktop" aria-label="Secciones">
           <button data-tab="colas" class="nav-btn active" type="button">Descargas</button>
@@ -184,6 +185,7 @@
               <option value="remux">Remux</option>
               <option value="vaapi">Compatibilidad</option>
             </select>
+            <div id="player-resume-hint" class="resume-hint hidden"></div>
             <div class="preplay-actions">
               <button type="button" class="btn" id="player-play">Reproducir</button>
               <button type="button" class="btn ghost" id="player-problems">¿Problemas al reproducir?</button>
@@ -469,6 +471,7 @@
 
   <div id="drive-screen" class="drive-screen hidden" role="dialog" aria-modal="true"></div>
   <div id="system-status-screen" class="system-status-screen hidden" role="main" aria-label="Estado del Mini PC"></div>
+  <div id="live-users-screen" class="system-status-screen hidden" role="main" aria-label="Usuarios en vivo"></div>
 
   <div id="action-modal" class="modal hidden">
     <div class="modal-card" id="action-card">
