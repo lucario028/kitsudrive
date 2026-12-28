@@ -1,0 +1,119 @@
+#!/bin/bash
+# Monta automaticamente particiones de datos (USB/SATA/NVMe) bajo /srv/hdds/<nombre>
+# Uso: hdd-automount add <kernel> | remove <kernel> | scan
+ROOT=/srv/hdds
+STATE=/run/hdd-automount
+LOG=/var/log/hdd-automount.log
+mkdir -p "$ROOT" "$STATE"
+log(){ echo "$(date '+%F %T') $*" >> "$LOG"; }
+
+is_system_disk() {
+  local pk="$1" p
+  case "$pk" in mmcblk0|mmcblk0boot*|loop*|ram*|zram*|sr*|dm-*) return 0;; esac
+  for p in $(lsblk -lnpo NAME "/dev/$pk" 2>/dev/null); do
+    if lsblk -lnpo MOUNTPOINTS "$p" 2>/dev/null | grep -qxE '/|/boot|/boot/efi|/usr|/var'; then return 0; fi
+  done
+  return 1
+}
+
+sanitize() { echo "$1" | sed 's#[/\\:*?"<>|[:space:]]#_#g; s#^\.\+##; s#_\+#_#g'; }
+
+do_add() {
+  local k="$1" dev="/dev/$1"
+  [ -b "$dev" ] || return 0
+  local dtype pk
+  unset B_TYPE B_LABEL B_UUID B_PART_ENTRY_TYPE
+  eval "$(blkid -o export "$dev" 2>/dev/null | grep -E '^(TYPE|LABEL|UUID|PART_ENTRY_TYPE)=' | sed 's/^/B_/')"
+  dtype=$(lsblk -dno TYPE "$dev" 2>/dev/null)
+  pk=$(lsblk -dno PKNAME "$dev" 2>/dev/null)
+  [ -z "$pk" ] && pk="$k"
+  if [ "$dtype" = "disk" ]; then
+    [ "$(lsblk -no NAME "$dev" | wc -l)" -gt 1 ] && return 0
+  fi
+  [ -z "$B_TYPE" ] && return 0
+  case "$B_TYPE" in swap|crypto_LUKS|LVM2_member|linux_raid_member|iso9660|udf|squashfs) return 0;; esac
+  case "$B_PART_ENTRY_TYPE" in c12a7328-f81f-11d2-ba4b-00a0c93ec93b|e3c9e316-0b5c-4db8-817d-f92df00215ae|21686148-6449-6e6f-744e-656564454649) return 0;; esac
+  is_system_disk "$pk" && return 0
+
+  local existing
+  existing=$(findmnt -rn -S "$dev" -o TARGET | grep -v "^$ROOT/" | head -1)
+
+  local name
+  name=$(sanitize "$B_LABEL")
+  [ -z "$name" ] && name=$(sanitize "$B_UUID")
+  [ -z "$name" ] && name="$k"
+  if [ -f "$STATE/$k" ]; then name=$(cat "$STATE/$k"); fi
+  local target="$ROOT/$name"
+  if [ -e "$target" ] && ! mountpoint -q "$target"; then
+    if [ -n "$(ls -A "$target" 2>/dev/null)" ]; then name="${name}_${k}"; target="$ROOT/$name"; fi
+  elif mountpoint -q "$target"; then
+    local src; src=$(findmnt -rn -o SOURCE "$target")
+    if [ "$src" != "$dev" ] && [ "$src" != "$existing" ]; then name="${name}_${k}"; target="$ROOT/$name"; fi
+  fi
+  if mountpoint -q "$target"; then echo "$name" > "$STATE/$k"; return 0; fi
+  mkdir -p "$target"
+
+  if [ -n "$existing" ]; then
+    mount --bind "$existing" "$target" && { echo "$name" > "$STATE/$k"; log "bind $existing -> $target"; }
+    return 0
+  fi
+
+  local opts="rw,noatime"
+  case "$B_TYPE" in
+    vfat|exfat|ntfs|ntfs3|msdos) opts="$opts,uid=0,gid=0,umask=0000" ;;
+  esac
+  local ok=1
+  if [ "$B_TYPE" = "ntfs" ]; then
+    mount -t ntfs3 -o "$opts" "$dev" "$target" 2>>"$LOG" && ok=0 || { log "ntfs3 fallo en $dev, probando ntfs-3g"; mount -t ntfs-3g -o "$opts" "$dev" "$target" 2>>"$LOG" && ok=0; }
+  else
+    mount -o "$opts" "$dev" "$target" 2>>"$LOG" && ok=0
+    if [ $ok -ne 0 ]; then
+      mount -o ro,noatime "$dev" "$target" 2>>"$LOG" && { ok=0; log "$dev montado SOLO LECTURA"; }
+    fi
+  fi
+  if [ $ok -eq 0 ]; then
+    echo "$name" > "$STATE/$k"; log "montado $dev ($B_TYPE) en $target"
+  else
+    log "ERROR montando $dev ($B_TYPE)"; rmdir "$target" 2>/dev/null
+  fi
+}
+
+cleanup() {
+  local t s base
+  findmnt -rn -o TARGET,SOURCE | while read -r t s; do
+    case "$t" in "$ROOT"/*)
+      base="${s%%[*}"
+      if [ ! -e "$base" ]; then umount -l "$t" 2>>"$LOG"; log "limpieza: $t ($s ya no existe)"; fi;;
+    esac
+  done
+  find "$ROOT" -mindepth 1 -maxdepth 1 -type d -empty -delete 2>/dev/null
+}
+
+do_remove() {
+  local k="$1" name=""
+  [ -f "$STATE/$k" ] && name=$(cat "$STATE/$k")
+  if [ -n "$name" ] && mountpoint -q "$ROOT/$name"; then
+    umount "$ROOT/$name" 2>>"$LOG" || umount -l "$ROOT/$name" 2>>"$LOG"
+    log "desmontado $ROOT/$name ($k)"
+  fi
+  rm -f "$STATE/$k"
+  sleep 1
+  cleanup
+}
+
+do_scan() {
+  cleanup
+  local n
+  for n in $(lsblk -lnpo NAME,TYPE | awk '$2=="part"||$2=="disk"{print $1}'); do
+    do_add "$(basename "$n")"
+  done
+}
+
+exec 9>/run/hdd-automount.lock
+flock -w 60 9
+case "$1" in
+  add) do_add "$2" ;;
+  remove) do_remove "$2" ;;
+  scan|"") do_scan ;;
+  *) echo "uso: $0 add|remove <dev> | scan"; exit 1 ;;
+esac

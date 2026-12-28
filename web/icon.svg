@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="kitsuDrive">
+  <rect width="128" height="128" rx="28" fill="#131318"/>
+  <rect x="12" y="12" width="104" height="104" rx="22" fill="#1F1F25"/>
+  <path d="M30 50h28l8 8h32v38H30z" fill="#C1C1FF"/>
+  <path d="M30 42h24l6 8H30z" fill="#C1C1FF"/>
+  <path d="M86 34l8 8-8 8-8-8z" fill="#FFB956"/>
+</svg>

@@ -1,0 +1,4 @@
+# Montaje automatico de discos de datos bajo /srv/hdds
+ACTION=="add", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", KERNEL=="sd*|nvme*|mmcblk[1-9]*", RUN{program}+="/usr/bin/systemd-run --no-block --collect --unit=hdd-automount-add-%k /usr/local/sbin/hdd-automount add %k"
+ACTION=="add", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="sd*|nvme*", RUN{program}+="/usr/bin/systemd-run --no-block --collect --unit=hdd-automount-add-%k /usr/local/sbin/hdd-automount add %k"
+ACTION=="remove", SUBSYSTEM=="block", KERNEL=="sd*|nvme*|mmcblk[1-9]*", RUN{program}+="/usr/bin/systemd-run --no-block --collect --unit=hdd-automount-rm-%k /usr/local/sbin/hdd-automount remove %k"

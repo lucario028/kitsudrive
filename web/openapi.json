@@ -1,0 +1,499 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "kitsuDrive",
+    "version": "1.0.0",
+    "description": "Mini API REST para controlar NAS, drives, colas, la bóveda de contraseñas y la emisión a TV sobre VPN y DNS propio. Las rutas /api/v1/* requieren Authorization: Bearer, salvo GET /api/v1/health, GET /api/v1/openapi.json, GET /api/v1/cast/stream/{cast_id}/{filename}, POST /api/v1/auth/pair/start, GET /api/v1/auth/pair/poll, GET /api/v1/gdrive/oauth/callback y GET /api/v1/kumoyami/patreon/callback. El parámetro ?token= se acepta en la descarga o reproducción de archivos del NAS, en los subtítulos y en el stream remux. La URL de emisión usa un cast_id efímero y no lleva el token principal."
+  },
+  "servers": [{ "url": "/" }],
+  "components": {
+    "securitySchemes": {
+      "bearer": { "type": "http", "scheme": "bearer" }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": { "error": { "type": "string" } }
+      },
+      "Queue": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "dest_dir": { "type": "string" },
+          "max_parallel": { "type": "integer" },
+          "paused": { "type": "boolean" },
+          "auto_extract": { "type": "boolean", "nullable": true },
+          "extract_dir": { "type": "string", "nullable": true },
+          "delete_archive_after_extract": { "type": "boolean", "nullable": true }
+        }
+      }
+    }
+  },
+  "security": [{ "bearer": [] }],
+  "paths": {
+    "/api/v1/health": {
+      "get": {
+        "security": [],
+        "summary": "Estado del servicio",
+        "responses": { "200": { "description": "Servicio activo" } }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "security": [],
+        "summary": "Documento OpenAPI",
+        "responses": { "200": { "description": "Especificación OpenAPI 3.0" } }
+      }
+    },
+    "/api/v1/nas/drives": {
+      "get": { "summary": "Discos bajo la raíz NAS con espacio, power_state (active, standby o unknown) y temperature_c opcional. La temperatura se lee con smartctl -n standby y no despierta un disco en reposo; la lectura se cachea unos 25 s.", "responses": { "200": { "description": "Lista de discos" }, "401": { "description": "Sin token" } } }
+    },
+    "/api/v1/nas/drives/{name}/smart": {
+      "get": { "summary": "Informe SMART del disco. Si está en reposo no lo despierta.", "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Informe SMART" }, "400": { "description": "Unidad inválida" } } }
+    },
+    "/api/v1/nas/drives/{name}/standby": {
+      "post": { "summary": "Sincroniza y deja el disco en reposo", "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Disco en reposo" }, "400": { "description": "No se puede dormir" } } }
+    },
+    "/api/v1/nas/drives/{name}/wake": {
+      "post": { "summary": "Despierta un disco en reposo", "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Disco activo" }, "400": { "description": "No se pudo despertar" } } }
+    },
+    "/api/v1/nas/drives/{name}/unmount": {
+      "post": { "summary": "Desmontaje seguro y reposo del disco", "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Desmontado" }, "400": { "description": "Ocupado o disco del sistema" } } }
+    },
+    "/api/v1/nas/info": {
+      "get": {
+        "summary": "Tamaño recursivo de un archivo o carpeta",
+        "parameters": [{ "name": "path", "in": "query", "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "size, files, folders y modified" }, "400": { "description": "Ruta inválida" } }
+      }
+    },
+    "/api/v1/stream/pretranscode": {
+      "post": { "summary": "Prepara un MP4 completo en caché", "responses": { "202": { "description": "Trabajo aceptado" }, "400": { "description": "Video inexistente" } } }
+    },
+    "/api/v1/stream/pretranscode/{id}": {
+      "get": { "summary": "Progreso de la pre-transcodificación", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Estado" } } }
+    },
+    "/api/v1/stream/pretranscode/{id}/cancel": {
+      "post": { "summary": "Cancela la pre-transcodificación", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Cancelado" } } }
+    },
+    "/api/v1/stream/hls/start": {
+      "post": { "summary": "Abre una sesión HLS nativa para iPhone e iPad", "responses": { "200": { "description": "session_id y playlist" }, "400": { "description": "Video inexistente" } } }
+    },
+    "/api/v1/stream/hls/{id}/stop": {
+      "post": { "summary": "Cierra la sesión HLS y borra sus segmentos", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Sesión cerrada" } } }
+    },
+    "/api/v1/stream/hls/{id}/index.m3u8": {
+      "get": {
+        "security": [],
+        "summary": "Lista HLS. Safari pide este recurso sin cabecera Authorization, así que acepta token en la query",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "token", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "application/vnd.apple.mpegurl" } }
+      }
+    },
+    "/api/v1/stream/hls/{id}/{segment}": {
+      "get": {
+        "security": [],
+        "summary": "Segmento MPEG-TS con Range y 206 Partial Content",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "segment", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "token", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "video/mp2t" }, "206": { "description": "Partial Content" } }
+      }
+    },
+    "/api/v1/nas/list": {
+      "get": {
+        "summary": "Listar una carpeta del NAS",
+        "parameters": [{ "name": "path", "in": "query", "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Entradas" }, "400": { "description": "Ruta fuera de la raíz" } }
+      }
+    },
+    "/api/v1/nas/file": {
+      "get": {
+        "summary": "Descargar o reproducir un archivo con soporte Range",
+        "parameters": [
+          { "name": "path", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "download", "in": "query", "schema": { "type": "string" } },
+          { "name": "token", "in": "query", "schema": { "type": "string" }, "description": "Solo para reproducción o descarga directa" }
+        ],
+        "responses": { "200": { "description": "Archivo completo" }, "206": { "description": "Rango parcial" } }
+      }
+    },
+    "/api/v1/nas/upload": {
+      "post": {
+        "summary": "Subir un archivo (multipart o cuerpo binario)",
+        "parameters": [
+          { "name": "path", "in": "query", "schema": { "type": "string" } },
+          { "name": "name", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Archivo guardado" } }
+      }
+    },
+    "/api/v1/nas/mkdir": {
+      "post": { "summary": "Crear carpeta", "responses": { "200": { "description": "Carpeta creada" } } }
+    },
+    "/api/v1/nas/rename": {
+      "post": { "summary": "Renombrar o mover dentro del NAS", "responses": { "200": { "description": "Renombrado" } } }
+    },
+    "/api/v1/nas/copy": {
+      "post": {
+        "summary": "Copiar archivos o carpetas del NAS en segundo plano",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["sources", "dest_dir"],
+                "properties": {
+                  "sources": { "type": "array", "items": { "type": "string" } },
+                  "dest_dir": { "type": "string" },
+                  "conflict": { "type": "string", "enum": ["rename", "overwrite", "skip"] }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "202": { "description": "Trabajo aceptado" }, "400": { "description": "Ruta fuera del NAS o destino inválido" } }
+      }
+    },
+    "/api/v1/nas/move": {
+      "post": {
+        "summary": "Mover archivos o carpetas del NAS; en el mismo disco usa rename y entre discos copia, verifica y borra",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["sources", "dest_dir"],
+                "properties": {
+                  "sources": { "type": "array", "items": { "type": "string" } },
+                  "dest_dir": { "type": "string" },
+                  "conflict": { "type": "string", "enum": ["rename", "overwrite", "skip"] }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "202": { "description": "Trabajo aceptado" }, "400": { "description": "Ruta fuera del NAS o destino inválido" } }
+      }
+    },
+    "/api/v1/nas/jobs": {
+      "get": { "summary": "Trabajos de copia y movimiento del NAS, con velocidad e historial", "responses": { "200": { "description": "Lista de trabajos" } } }
+    },
+    "/api/v1/nas/jobs/clear": {
+      "post": { "summary": "Limpiar historial de copias y movimientos terminados", "responses": { "200": { "description": "Cola actual" } } }
+    },
+    "/api/v1/nas/jobs/{id}": {
+      "get": {
+        "summary": "Progreso de un trabajo de copia o movimiento",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Trabajo" }, "404": { "description": "No existe" } }
+      }
+    },
+    "/api/v1/nas/jobs/{id}/cancel": {
+      "post": {
+        "summary": "Cancelar un trabajo de copia o movimiento",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Trabajo" }, "404": { "description": "No existe" } }
+      }
+    },
+    "/api/v1/nas/entry": {
+      "delete": {
+        "summary": "Eliminar archivo o carpeta",
+        "parameters": [{ "name": "path", "in": "query", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Eliminado" } }
+      }
+    },
+    "/api/v1/nas/extract": {
+      "post": {
+        "summary": "Descomprimir un ZIP, RAR o 7z del NAS en segundo plano",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                  "path": { "type": "string" },
+                  "dest_dir": { "type": "string" },
+                  "password": { "type": "string" },
+                  "save_password": { "type": "boolean" },
+                  "save_password_label": { "type": "string" },
+                  "delete_after": { "type": "boolean" }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "202": { "description": "Trabajo aceptado" }, "400": { "description": "Ruta fuera del NAS o archivo no válido" } }
+      }
+    },
+    "/api/v1/nas/extract/jobs": {
+      "get": { "summary": "Trabajos de descompresión del NAS", "responses": { "200": { "description": "Lista de trabajos" } } }
+    },
+    "/api/v1/nas/extract/jobs/clear": {
+      "post": { "summary": "Quitar descompresiones terminadas o fallidas", "responses": { "200": { "description": "Trabajos activos" } } }
+    },
+    "/api/v1/extractions": {
+      "get": { "summary": "Cola de descompresión con progreso en vivo", "responses": { "200": { "description": "Estado de la cola" } } }
+    },
+    "/api/v1/extractions/clear": {
+      "post": { "summary": "Limpiar historial de extracciones terminadas", "responses": { "200": { "description": "Cola actual" } } }
+    },
+    "/api/v1/extractions/{id}/cancel": {
+      "post": { "summary": "Cancelar una extracción en cola o en curso", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Trabajo cancelado" } } }
+    },
+    "/api/v1/cast/devices": {
+      "get": { "summary": "Descubrir televisores DLNA y Chromecast en la red local", "responses": { "200": { "description": "Dispositivos" } } }
+    },
+    "/api/v1/cast/play": {
+      "post": {
+        "summary": "Emitir un archivo del NAS a un MediaRenderer DLNA o Chromecast",
+        "responses": { "200": { "description": "Emisión iniciada" }, "400": { "description": "Dispositivo o archivo no válido" } }
+      }
+    },
+    "/api/v1/cast/control": {
+      "post": {
+        "summary": "Control remoto: play, pause, stop, seek o volume",
+        "responses": { "200": { "description": "Estado actualizado" } }
+      }
+    },
+    "/api/v1/cast/status": {
+      "get": { "summary": "Estado de la emisión activa", "responses": { "200": { "description": "Estado" } } }
+    },
+    "/api/v1/cast/stream/{cast_id}/{filename}": {
+      "get": {
+        "security": [],
+        "summary": "Flujo temporal del archivo para el televisor o Chromecast, con Range y cabeceras DLNA",
+        "parameters": [
+          { "name": "cast_id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "filename", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Archivo completo" }, "206": { "description": "Rango parcial" }, "404": { "description": "Emisión detenida o caducada" } }
+      }
+    },
+    "/api/v1/providers": {
+      "get": { "summary": "Estado de OpenList, Google Drive y KumoYami sin secretos", "responses": { "200": { "description": "Estado" } } }
+    },
+    "/api/v1/providers/{source}/connect": {
+      "post": {
+        "summary": "Conectar y guardar un proveedor",
+        "parameters": [{ "name": "source", "in": "path", "required": true, "schema": { "type": "string", "enum": ["openlist", "google_drive", "kumoyami"] } }],
+        "responses": { "200": { "description": "Conectado" } }
+      }
+    },
+    "/api/v1/providers/{source}/browse": {
+      "get": {
+        "summary": "Explorar un proveedor. Drive acepta my_drive, shared_with_me, shared_drives, drive:<id> y una carpeta personalizada por ID o enlace",
+        "parameters": [
+          { "name": "source", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "path", "in": "query", "schema": { "type": "string" } },
+          { "name": "mode", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Listado" } }
+      }
+    },
+    "/api/v1/providers/{source}/search": {
+      "get": {
+        "summary": "Buscar archivos y carpetas de Google Drive o KumoYami por nombre",
+        "parameters": [
+          { "name": "source", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "q", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "mode", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Resultados" } }
+      }
+    },
+    "/api/v1/providers/{source}/open-link": {
+      "post": { "summary": "Abrir un enlace, ID o carpeta personalizada de Drive", "responses": { "200": { "description": "Listado o archivo" } } }
+    },
+    "/api/v1/queues": {
+      "get": { "summary": "Colas con progreso, velocidad, ETA, descompresión y disco", "responses": { "200": { "description": "Colas" } } },
+      "post": { "summary": "Crear cola", "responses": { "200": { "description": "Cola creada" } } }
+    },
+    "/api/v1/queues/{id}": {
+      "patch": { "summary": "Editar cola, destino, paralelismo y descompresión", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Cola actualizada" } } },
+      "delete": { "summary": "Eliminar cola", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Eliminada" } } }
+    },
+    "/api/v1/queues/{id}/pause": { "post": { "summary": "Pausar cola", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Pausada" } } } },
+    "/api/v1/queues/{id}/resume": { "post": { "summary": "Reanudar cola", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Reanudada" } } } },
+    "/api/v1/queues/{id}/clear": { "post": { "summary": "Limpiar tareas terminadas", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Limpia" } } } },
+    "/api/v1/queues/{id}/retry": { "post": { "summary": "Reintentar tareas fallidas", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Reintentadas" } } } },
+    "/api/v1/queues/{id}/enqueue": { "post": { "summary": "Enviar archivos o carpetas de un drive a la cola", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Encolado" } } } },
+    "/api/v1/queues/{id}/tasks/{task_id}": { "delete": { "summary": "Quitar una tarea", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }, { "name": "task_id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Quitada" } } } },
+    "/api/v1/queues/{id}/tasks/{task_id}/retry-extract": { "post": { "summary": "Reintentar descompresión", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }, { "name": "task_id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Pendiente" } } } },
+    "/api/v1/events": { "get": { "summary": "Eventos SSE con el estado de las colas", "responses": { "200": { "description": "Flujo text/event-stream" } } } },
+    "/api/v1/space": {
+      "get": {
+        "summary": "Proyección de espacio en disco",
+        "parameters": [
+          { "name": "dest", "in": "query", "schema": { "type": "string" } },
+          { "name": "bytes", "in": "query", "schema": { "type": "integer" } }
+        ],
+        "responses": { "200": { "description": "Proyección" } }
+      }
+    },
+    "/api/v1/settings": {
+      "get": { "summary": "Preferencias de descarga y descompresión", "responses": { "200": { "description": "Preferencias" } } },
+      "patch": { "summary": "Actualizar preferencias", "responses": { "200": { "description": "Guardado" } } }
+    },
+    "/api/v1/archive-passwords": {
+      "get": { "summary": "Listar contraseñas enmascaradas", "responses": { "200": { "description": "Bóveda" } } },
+      "post": { "summary": "Agregar contraseña", "responses": { "200": { "description": "Creada" } } }
+    },
+    "/api/v1/archive-passwords/{id}": {
+      "delete": { "summary": "Eliminar contraseña", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Eliminada" } } }
+    },
+    "/api/v1/nas/media/tracks": {
+      "get": {
+        "summary": "Pistas de video, audio y subtítulos de un archivo del NAS, incluida la duración real de ffprobe",
+        "parameters": [{ "name": "path", "in": "query", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Pistas" }, "401": { "description": "Sin token" } }
+      }
+    },
+    "/api/v1/nas/media/subtitle": {
+      "get": {
+        "summary": "Subtítulo en WebVTT limpio, incrustado o externo, con caché en disco",
+        "parameters": [
+          { "name": "path", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "source", "in": "query", "schema": { "type": "string", "enum": ["embedded", "external"] } },
+          { "name": "index", "in": "query", "schema": { "type": "integer" } },
+          { "name": "file", "in": "query", "schema": { "type": "string" } },
+          { "name": "start", "in": "query", "schema": { "type": "number" }, "description": "Desplaza las marcas de tiempo cuando el stream empezó en ese segundo" },
+          { "name": "token", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "text/vtt" } }
+      }
+    },
+    "/api/v1/nas/media/stream": {
+      "get": {
+        "summary": "Stream MP4 fragmentado: remux por defecto, o compatibilidad VA-API con fallback a software",
+        "parameters": [
+          { "name": "path", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "audio", "in": "query", "schema": { "type": "integer" } },
+          { "name": "mode", "in": "query", "schema": { "type": "string", "enum": ["remux", "vaapi", "auto-transcode", "software"] } },
+          { "name": "start", "in": "query", "schema": { "type": "number" }, "description": "Segundo inicial del stream. Con start mayor que 0 el remux recodifica para empezar exactamente en ese segundo" },
+          { "name": "token", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "video/mp4. La cabecera X-Media-Mode indica remux, vaapi o software" } }
+      }
+    },
+    "/api/v1/auth/pair/start": {
+      "post": {
+        "security": [],
+        "summary": "Crear un código corto para activar un TV u otro dispositivo",
+        "responses": { "200": { "description": "device_id, code y expires_in" }, "429": { "description": "Demasiados intentos" } }
+      }
+    },
+    "/api/v1/auth/pair/poll": {
+      "get": {
+        "security": [],
+        "summary": "Consultar si el código fue aprobado. El token se entrega una sola vez",
+        "parameters": [{ "name": "device_id", "in": "query", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "pending, approved o expired" } }
+      }
+    },
+    "/api/v1/auth/pair/pending": {
+      "get": { "summary": "Dispositivos esperando aprobación", "responses": { "200": { "description": "Lista pendiente" } } }
+    },
+    "/api/v1/auth/pair/approve": {
+      "post": {
+        "summary": "Aprobar un código de activación",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["code"], "properties": { "code": { "type": "string" } } } } } },
+        "responses": { "200": { "description": "Aprobado" }, "400": { "description": "Código inválido o caducado" } }
+      }
+    },
+    "/api/v1/auth/pair/reject": {
+      "post": {
+        "summary": "Rechazar un código de activación",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["code"], "properties": { "code": { "type": "string" } } } } } },
+        "responses": { "200": { "description": "Rechazado" }, "400": { "description": "Código inválido o caducado" } }
+      }
+    },
+    "/api/v1/gdrive/import-json": {
+      "post": {
+        "summary": "Importar credentials.json de Google Cloud o una sesión exportada",
+        "responses": { "200": { "description": "Estado de Google Drive sin secretos" }, "400": { "description": "JSON inválido" } }
+      }
+    },
+    "/api/v1/gdrive/oauth/start": {
+      "post": {
+        "summary": "Crear la URL de autorización OAuth de Google Drive",
+        "responses": { "200": { "description": "auth_url y redirect_uri" } }
+      }
+    },
+    "/api/v1/gdrive/oauth/exchange": {
+      "post": {
+        "summary": "Canjear el código o la URL de redirección por la sesión de Drive",
+        "responses": { "200": { "description": "Estado conectado sin secretos" } }
+      }
+    },
+    "/api/v1/gdrive/oauth/callback": {
+      "get": {
+        "security": [],
+        "summary": "Callback HTTP de Google OAuth si esa URI está registrada",
+        "parameters": [
+          { "name": "code", "in": "query", "schema": { "type": "string" } },
+          { "name": "state", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Autorización recibida" } }
+      }
+    },
+    "/api/v1/gdrive/test": {
+      "post": { "summary": "Probar y reconectar Google Drive con la sesión guardada", "responses": { "200": { "description": "Estado" } } }
+    },
+    "/api/v1/gdrive/disconnect": {
+      "post": { "summary": "Desconectar y borrar credenciales de Google Drive", "responses": { "200": { "description": "Estado vacío" } } }
+    },
+    "/api/v1/gdrive/status": {
+      "get": { "summary": "Estado de Google Drive sin secretos", "responses": { "200": { "description": "Estado" } } }
+    },
+    "/api/v1/kumoyami/resolve": {
+      "post": {
+        "summary": "Resolver el código de servidor de KumoYami en el directorio y guardar las URL",
+        "responses": { "200": { "description": "files_url y library_url" }, "400": { "description": "Código inválido" } }
+      }
+    },
+    "/api/v1/kumoyami/patreon/start": {
+      "post": {
+        "summary": "Iniciar Device Login de KumoYami (Patreon SSO) igual que la app de escritorio",
+        "responses": { "200": { "description": "auth_url, user_code, state e interval. No incluye deviceCode ni token" } }
+      }
+    },
+    "/api/v1/kumoyami/patreon/exchange": {
+      "post": {
+        "summary": "Completar Patreon SSO con la URL de redirección, el código de usuario o el token Bearer",
+        "responses": { "200": { "description": "Estado conectado sin secretos" }, "400": { "description": "Pendiente o código inválido" } }
+      }
+    },
+    "/api/v1/kumoyami/patreon/callback": {
+      "get": {
+        "security": [],
+        "summary": "Callback HTTP de KumoYami/Patreon si el navegador vuelve al servidor",
+        "parameters": [
+          { "name": "code", "in": "query", "schema": { "type": "string" } },
+          { "name": "token", "in": "query", "schema": { "type": "string" } },
+          { "name": "state", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Inicio de sesión recibido" } }
+      }
+    },
+    "/api/v1/kumoyami/test": {
+      "post": { "summary": "Probar y reconectar KumoYami con la sesión guardada", "responses": { "200": { "description": "Estado" } } }
+    },
+    "/api/v1/kumoyami/disconnect": {
+      "post": { "summary": "Desconectar y borrar el token Bearer de KumoYami", "responses": { "200": { "description": "Estado vacío" } } }
+    },
+    "/api/v1/kumoyami/status": {
+      "get": { "summary": "Estado de KumoYami sin secretos ni tokens en claro", "responses": { "200": { "description": "Estado" } } }
+    }
+  }
+}

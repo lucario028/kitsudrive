@@ -1,0 +1,12 @@
+[Unit]
+Description=Montaje automatico de discos de datos en /srv/hdds
+After=local-fs.target
+Before=openlist-descargas.service smbd.service minidlna.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/hdd-automount scan
+
+[Install]
+WantedBy=multi-user.target

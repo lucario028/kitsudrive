@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Descargas OpenList
+Name[es_MX]=Descargas OpenList
+Comment=Explora y descarga archivos desde OpenList, Google Drive y KumoYami
+Comment[es_MX]=Explora y descarga archivos desde OpenList, Google Drive y KumoYami
+Exec=openlist-descargas
+Icon=openlist-descargas
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=OpenList;AList;Google Drive;KumoYami;Patreon;descargas;archivos;
+StartupNotify=true
+StartupWMClass=Descargas OpenList, Google Drive y KumoYami

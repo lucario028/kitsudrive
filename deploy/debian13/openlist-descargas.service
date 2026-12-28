@@ -1,0 +1,13 @@
+[Unit]
+Description=kitsuDrive (OpenList Descargas)
+After=network-online.target hdd-automount.service
+Wants=network-online.target hdd-automount.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/openlist-descargas --serve --bind 0.0.0.0:8090 --nas-root /srv/hdds
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
