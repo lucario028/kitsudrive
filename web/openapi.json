@@ -227,7 +227,8 @@
                   "password": { "type": "string" },
                   "save_password": { "type": "boolean" },
                   "save_password_label": { "type": "string" },
-                  "delete_after": { "type": "boolean" }
+                  "delete_after": { "type": "boolean" },
+                  "create_subfolder": { "type": "boolean", "default": true, "description": "Si es true, extrae cada archivo en dest_dir/<nombre>. Si es false, extrae directo en dest_dir." }
                 }
               }
             }
@@ -243,7 +244,8 @@
       "post": { "summary": "Quitar descompresiones terminadas o fallidas", "responses": { "200": { "description": "Trabajos activos" } } }
     },
     "/api/v1/extractions": {
-      "get": { "summary": "Cola de descompresión con progreso en vivo", "responses": { "200": { "description": "Estado de la cola" } } }
+      "get": { "summary": "Cola de descompresión con progreso en vivo", "responses": { "200": { "description": "Estado de la cola" } } },
+      "post": { "summary": "Encolar una o varias descompresiones", "responses": { "202": { "description": "Trabajo aceptado" }, "400": { "description": "Ruta fuera del NAS o archivo no válido" } } }
     },
     "/api/v1/extractions/clear": {
       "post": { "summary": "Limpiar historial de extracciones terminadas", "responses": { "200": { "description": "Cola actual" } } }

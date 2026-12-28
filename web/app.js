@@ -346,6 +346,9 @@ async function boot() {
   });
   $("extract-cancel").addEventListener("click", closeExtract);
   $("extract-form").addEventListener("submit", submitExtract);
+  $("extract-subfolder").addEventListener("change", () => {
+    setExtractCreateSubfolderPref($("extract-subfolder").checked);
+  });
   $("extract-browse").addEventListener("click", () => openPicker("extract-dest", false));
   $("move-cancel").addEventListener("click", () => $("move-modal").classList.add("hidden"));
   $("move-browse").addEventListener("click", () => openPicker("move-dest", false));
@@ -863,6 +866,25 @@ function isArchiveName(name) {
   return /\.part0*1\.rar$/.test(n);
 }
 
+function extractCreateSubfolderPref() {
+  const raw = localStorage.getItem("kitsudrive.extractCreateSubfolder");
+  if (raw === "0" || raw === "false") return false;
+  return true;
+}
+
+function setExtractCreateSubfolderPref(on) {
+  localStorage.setItem("kitsudrive.extractCreateSubfolder", on ? "1" : "0");
+}
+
+function syncExtractSubfolderToggle() {
+  const toggle = $("extract-subfolder");
+  if (toggle) toggle.checked = extractCreateSubfolderPref();
+}
+
+function extractSubfolderLabel(job) {
+  return job.create_subfolder === false ? "Directo en la carpeta destino" : "Subcarpeta por archivo";
+}
+
 function defaultExtractDest() {
   const configured = (state.settings && state.settings.default_extract_dir) || "";
   const root = (state.settings && state.settings.nas_root) || "";
@@ -1018,6 +1040,7 @@ function extractionActiveHtml(job) {
       <div class="grow">
         <strong>${esc(job.archive_name || job.path || "")}</strong>
         <div class="muted">Destino: ${esc(job.destination || job.dest_dir || "")}</div>
+        <div class="muted">${esc(extractSubfolderLabel(job))}</div>
       </div>
       <span class="extract-chip">${esc(job.tool || "…")}</span>
     </div>
@@ -1034,6 +1057,7 @@ function extractionQueuedHtml(job) {
       <div class="grow">
         <strong>${esc(job.archive_name || job.path || "")}</strong>
         <div class="muted">Destino: ${esc(job.destination || job.dest_dir || "")}</div>
+        <div class="muted">${esc(extractSubfolderLabel(job))}</div>
       </div>
       <button type="button" class="btn small ghost" data-extract-cancel="${esc(job.id || job.job_id)}">Quitar</button>
     </div>
@@ -1050,6 +1074,7 @@ function extractionHistoryHtml(job) {
       <div class="grow">
         <strong>${esc(job.archive_name || job.path || "")}</strong>
         <div class="muted">Destino: ${esc(job.destination || job.dest_dir || "")}</div>
+        <div class="muted">${esc(extractSubfolderLabel(job))}</div>
         ${job.error && failed ? `<div class="error">${esc(job.error)}</div>` : ""}
       </div>
       <span class="extract-chip ${cls}">${chip}</span>
@@ -3611,6 +3636,7 @@ function openExtract(path, name) {
   $("extract-pass").value = "";
   $("extract-save").checked = false;
   $("extract-delete").checked = false;
+  syncExtractSubfolderToggle();
   $("extract-modal").classList.remove("hidden");
   pushAppHistory({ screen: "descomprimir" });
 }
@@ -3631,6 +3657,7 @@ function openExtractBatch(archives) {
   $("extract-pass").value = "";
   $("extract-save").checked = false;
   $("extract-delete").checked = false;
+  syncExtractSubfolderToggle();
   $("extract-modal").classList.remove("hidden");
 }
 
@@ -3649,6 +3676,7 @@ async function submitExtract(ev) {
         save_password: $("extract-save").checked,
         save_password_label: $("extract-name").textContent,
         delete_after: $("extract-delete").checked,
+        create_subfolder: $("extract-subfolder").checked,
       },
     });
     closeExtract();
@@ -4793,6 +4821,13 @@ function renderSettings() {
         <label class="check"><input type="checkbox" id="set-auto" ${s.default_auto_extract ? "checked" : ""}> Descomprimir ZIP/RAR al terminar</label>
         <div class="row"><input class="field" id="set-extract" placeholder="Carpeta destino por defecto" value="${esc(s.default_extract_dir || "")}"><button class="btn ghost" type="button" id="set-extract-browse">Explorar...</button></div>
         <label class="check"><input type="checkbox" id="set-del" ${s.default_delete_archive_after_extract ? "checked" : ""}> Borrar el comprimido después</label>
+        <label class="switch-row" for="set-extract-subfolder">
+          <span class="switch-copy">
+            <strong>Crear subcarpeta por archivo</strong>
+            <span class="muted">Si está desactivado, extrae todo directo en la carpeta destino</span>
+          </span>
+          <input class="switch" type="checkbox" role="switch" id="set-extract-subfolder" ${extractCreateSubfolderPref() ? "checked" : ""}>
+        </label>
         <input class="field" id="set-dest" placeholder="Carpeta de descarga por defecto" value="${esc(s.default_download_dir || "")}">
         <button class="btn" id="set-save">Guardar preferencias</button>
       </section>
@@ -4839,6 +4874,10 @@ function renderSettings() {
     if (code) decidePair(code, true);
   };
   $("set-extract-browse").onclick = () => openPicker("set-extract", true);
+  $("set-extract-subfolder").onchange = () => {
+    setExtractCreateSubfolderPref($("set-extract-subfolder").checked);
+    syncExtractSubfolderToggle();
+  };
   $("set-save").onclick = async () => {
     await api("/api/v1/settings", { method: "PATCH", json: {
       default_auto_extract: $("set-auto").checked,

@@ -50,6 +50,7 @@ pub struct ExtractEnqueue {
     pub password_mode: QueuePasswordMode,
     pub delete_after: bool,
     pub nas_root: Option<PathBuf>,
+    pub create_subfolder: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,6 +77,7 @@ pub struct ExtractJobView {
     pub finished_at: Option<String>,
     pub error: Option<String>,
     pub message: String,
+    pub create_subfolder: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -147,6 +149,7 @@ impl ExtractQueue {
             finished_at: None,
             error: None,
             message: "En cola".into(),
+            create_subfolder: request.create_subfolder,
         };
         {
             let mut inner = self.inner.lock();

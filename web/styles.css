@@ -1006,6 +1006,34 @@ html.tv .preplay-back { min-height: 60px; font-size: 1.15rem; }
   padding: 2px 8px; border-radius: 4px;
 }
 .cloud-toolbar { display: flex; gap: 4px; align-items: center; margin-bottom: 10px; }
+.switch-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  min-height: 48px; margin: 8px 0;
+}
+.switch-copy { display: grid; gap: 2px; min-width: 0; }
+.switch-copy strong { font-weight: 600; }
+.switch {
+  appearance: none; -webkit-appearance: none;
+  width: 52px; height: 32px; border-radius: 16px; flex: 0 0 auto; cursor: pointer;
+  background: var(--md-sys-color-surface-container-highest);
+  border: 2px solid var(--md-sys-color-outline);
+  position: relative; margin: 0;
+}
+.switch::after {
+  content: ""; position: absolute; width: 16px; height: 16px; border-radius: 50%;
+  top: 6px; left: 6px; background: var(--md-sys-color-outline);
+  transition: transform .15s ease, width .15s ease, height .15s ease, top .15s ease, left .15s ease, background .15s ease;
+}
+.switch:checked {
+  background: var(--md-sys-color-primary);
+  border-color: var(--md-sys-color-primary);
+}
+.switch:checked::after {
+  width: 24px; height: 24px; top: 2px; left: 2px;
+  transform: translateX(20px);
+  background: var(--md-sys-color-on-primary);
+}
+.switch:focus-visible { outline: 2px solid var(--md-sys-color-primary); outline-offset: 2px; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

@@ -482,7 +482,7 @@ async fn nas_extract_zip_boveda_clave_y_traversal() {
     let job = wait_job(&http, &base, &auth, plain["job_id"].as_str().unwrap()).await;
     assert_eq!(job["status"], "completed");
     assert_eq!(
-        fs::read_to_string(nas.join("plano").join("hola.txt")).unwrap(),
+        fs::read_to_string(nas.join("plano").join("plano").join("hola.txt")).unwrap(),
         "contenido nas"
     );
 
@@ -507,7 +507,7 @@ async fn nas_extract_zip_boveda_clave_y_traversal() {
     let job = wait_job(&http, &base, &auth, locked["job_id"].as_str().unwrap()).await;
     assert_eq!(job["status"], "completed", "{}", job);
     assert_eq!(
-        fs::read_to_string(nas.join("secreto").join("hola.txt")).unwrap(),
+        fs::read_to_string(nas.join("secreto").join("secreto").join("hola.txt")).unwrap(),
         "contenido nas"
     );
 
@@ -608,7 +608,7 @@ async fn nas_extract_zip_boveda_clave_y_traversal() {
         let job = wait_job(&http, &base, &auth, started["job_id"].as_str().unwrap()).await;
         assert_eq!(job["status"], "completed", "{}", job);
         assert_eq!(
-            fs::read_to_string(nas.join("obra-rar").join("hola-rar.txt")).unwrap(),
+            fs::read_to_string(nas.join("obra-rar").join("obra").join("hola-rar.txt")).unwrap(),
             "rar nas"
         );
     }
@@ -687,4 +687,99 @@ async fn cast_stream_range_y_caducidad() {
     assert!(openapi["paths"]["/api/v1/nas/extract"].is_object());
     assert!(openapi["paths"]["/api/v1/cast/play"].is_object());
     assert!(openapi["paths"]["/api/v1/cast/stream/{cast_id}/{filename}"].is_object());
+}
+
+fn write_named_zip(path: &std::path::Path, inner_name: &str, contents: &str) {
+    let dir = path.parent().unwrap();
+    let payload = dir.join(inner_name);
+    fs::write(&payload, contents.as_bytes()).unwrap();
+    let status = std::process::Command::new("zip")
+        .current_dir(dir)
+        .arg("-j")
+        .arg(path.file_name().unwrap())
+        .arg(inner_name)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let _ = fs::remove_file(payload);
+}
+
+#[tokio::test]
+async fn nas_extract_subcarpeta_configurable() {
+    let (base, token, dir, _state) = spawn_state().await;
+    let http = client();
+    let auth = format!("Bearer {token}");
+    let nas = dir.path().join("hdds").join("disco1");
+
+    write_named_zip(&nas.join("uno.zip"), "uno.txt", "uno");
+    write_named_zip(&nas.join("dos.zip"), "dos.txt", "dos");
+
+    let omitted = http
+        .post(format!("{base}/api/v1/nas/extract"))
+        .header("Authorization", &auth)
+        .json(&json!({ "path": "disco1/uno.zip", "dest_dir": "disco1/con-carpeta" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(omitted.status(), 202);
+    let omitted: Value = omitted.json().await.unwrap();
+    let job = wait_job(&http, &base, &auth, omitted["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "completed", "{}", job);
+    assert_eq!(job["create_subfolder"], true);
+    assert_eq!(
+        fs::read_to_string(nas.join("con-carpeta").join("uno").join("uno.txt")).unwrap(),
+        "uno"
+    );
+    assert!(!nas.join("con-carpeta").join("uno.txt").exists());
+
+    let flat = http
+        .post(format!("{base}/api/v1/extractions"))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "paths": ["disco1/uno.zip", "disco1/dos.zip"],
+            "dest_dir": "disco1/junto",
+            "create_subfolder": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(flat.status(), 202);
+    let flat: Value = flat.json().await.unwrap();
+    for job in flat["jobs"].as_array().unwrap() {
+        assert_eq!(job["create_subfolder"], false);
+        let done = wait_job(&http, &base, &auth, job["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "completed", "{}", done);
+        assert_eq!(done["create_subfolder"], false);
+    }
+    assert_eq!(
+        fs::read_to_string(nas.join("junto").join("uno.txt")).unwrap(),
+        "uno"
+    );
+    assert_eq!(
+        fs::read_to_string(nas.join("junto").join("dos.txt")).unwrap(),
+        "dos"
+    );
+    assert!(!nas.join("junto").join("uno").exists());
+    assert!(!nas.join("junto").join("dos").exists());
+
+    let explicit = http
+        .post(format!("{base}/api/v1/nas/extract"))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "path": "disco1/dos.zip",
+            "dest_dir": "disco1/explicito",
+            "create_subfolder": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(explicit.status(), 202);
+    let explicit: Value = explicit.json().await.unwrap();
+    let job = wait_job(&http, &base, &auth, explicit["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "completed", "{}", job);
+    assert_eq!(job["create_subfolder"], true);
+    assert_eq!(
+        fs::read_to_string(nas.join("explicito").join("dos").join("dos.txt")).unwrap(),
+        "dos"
+    );
 }

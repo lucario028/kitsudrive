@@ -484,6 +484,7 @@ impl DownloadManager {
             );
             return None;
         }
+        let create_subfolder = job.extract_dir.is_none();
         let dest = job
             .extract_dir
             .clone()
@@ -505,6 +506,7 @@ impl DownloadManager {
             password_mode: QueuePasswordMode::VaultFirst,
             delete_after: job.delete_after,
             nas_root: None,
+            create_subfolder,
         });
         self.set_extract_status(
             job.queue_id,
@@ -566,6 +568,7 @@ impl DownloadManager {
                         finished_at: None,
                         error: Some("La extracción desapareció de la cola".into()),
                         message: "La extracción desapareció de la cola".into(),
+                        create_subfolder: true,
                     };
                 }
                 std::thread::sleep(std::time::Duration::from_millis(80));

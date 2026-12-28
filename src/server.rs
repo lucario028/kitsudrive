@@ -2,7 +2,7 @@
 
 use crate::cast::{self, CastHub};
 use crate::engine::DownloadManager;
-use crate::extract::{default_extract_dir, is_primary_archive};
+use crate::extract::{archive_folder_name, is_primary_archive};
 use crate::extract_queue::{ExtractEnqueue, ExtractQueue, ExtractSource, QueuePasswordMode};
 use crate::gdrive::{DriveClient, DriveEndpoints};
 use crate::gdrive_oauth::{
@@ -352,7 +352,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/nas/extract", post(nas_extract))
         .route("/api/v1/nas/extract/jobs", get(nas_extract_jobs))
         .route("/api/v1/nas/extract/jobs/clear", post(nas_extract_jobs_clear))
-        .route("/api/v1/extractions", get(extractions_list))
+        .route("/api/v1/extractions", get(extractions_list).post(nas_extract))
         .route("/api/v1/extractions/clear", post(extractions_clear))
         .route("/api/v1/extractions/:id/cancel", post(extractions_cancel))
         .route("/api/v1/nas/media/tracks", get(nas_media_tracks))
@@ -2035,18 +2035,34 @@ fn lexical_nas_path(root: &FsPath, input: &str) -> ApiResult<PathBuf> {
     Ok(normalized)
 }
 
-fn resolve_extract_dest(state: &ServerState, archive: &FsPath, dest_dir: Option<&str>) -> ApiResult<PathBuf> {
+fn resolve_extract_dest(
+    state: &ServerState,
+    archive: &FsPath,
+    dest_dir: Option<&str>,
+    create_subfolder: bool,
+) -> ApiResult<PathBuf> {
     let requested = dest_dir.map(str::trim).filter(|value| !value.is_empty());
-    let dest = if let Some(dest) = requested {
+    let base = if let Some(dest) = requested {
         lexical_nas_path(&state.nas_root, dest)?
     } else if let Some(configured) = persist::load_config(&state.paths).default_extract_dir {
         if path_inside_root(&state.nas_root, &configured) {
             lexical_nas_path(&state.nas_root, &configured.to_string_lossy())?
         } else {
-            default_extract_dir(archive)
+            archive
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| state.nas_root.clone())
         }
     } else {
-        default_extract_dir(archive)
+        archive
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| state.nas_root.clone())
+    };
+    let dest = if create_subfolder {
+        base.join(archive_folder_name(archive))
+    } else {
+        base
     };
     if !path_inside_root(&state.nas_root, &dest) {
         return Err(ApiError::bad("La carpeta destino sale de la raíz del NAS"));
@@ -2065,6 +2081,7 @@ struct ExtractBody {
     save_password_label: Option<String>,
     #[serde(default)]
     delete_after: bool,
+    create_subfolder: Option<bool>,
 }
 
 async fn nas_extract(
@@ -2133,7 +2150,8 @@ fn enqueue_manual_extract(
             "Solo se pueden descomprimir ZIP, RAR, 7z o la primera parte de un RAR",
         ));
     }
-    let dest = resolve_extract_dest(state, &archive, body.dest_dir.as_deref())?;
+    let create_subfolder = body.create_subfolder.unwrap_or(true);
+    let dest = resolve_extract_dest(state, &archive, body.dest_dir.as_deref(), create_subfolder)?;
     let rel_path = rel_of(&state.nas_root, &archive);
     let rel_dest = rel_of(&state.nas_root, &dest);
     Ok(state.extract_queue.enqueue(ExtractEnqueue {
@@ -2147,6 +2165,7 @@ fn enqueue_manual_extract(
         password_mode: QueuePasswordMode::Preferred,
         delete_after: body.delete_after,
         nas_root: Some(state.nas_root.clone()),
+        create_subfolder,
     }))
 }
 
