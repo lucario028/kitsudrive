@@ -6,9 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const TELEMETRY_TTL: Duration = Duration::from_secs(25);
 
@@ -27,6 +27,139 @@ fn telemetry_cache() -> &'static Mutex<HashMap<String, CachedTelemetry>> {
 fn telemetry_refreshing() -> &'static Mutex<HashSet<String>> {
     static REFRESHING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     REFRESHING.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+#[derive(Clone, Debug)]
+struct SleepEntry {
+    since: i64,
+    io_baseline: (u64, u64),
+}
+
+fn sleeping_disks() -> &'static RwLock<HashMap<String, SleepEntry>> {
+    static SLEEPING: OnceLock<RwLock<HashMap<String, SleepEntry>>> = OnceLock::new();
+    SLEEPING.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn drive_space_cache() -> &'static Mutex<HashMap<String, (u64, u64, u64)>> {
+    static SPACE: OnceLock<Mutex<HashMap<String, (u64, u64, u64)>>> = OnceLock::new();
+    SPACE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn canonical_block_device(device: &str) -> String {
+    let raw = device.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let path = if raw.starts_with("/dev/") {
+        PathBuf::from(raw)
+    } else {
+        PathBuf::from(format!("/dev/{raw}"))
+    };
+    fs::canonicalize(&path)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+}
+
+fn block_kname(device: &str) -> String {
+    canonical_block_device(device)
+        .trim_start_matches("/dev/")
+        .to_string()
+}
+
+/// Lee `(reads_completed, writes_completed)` desde sysfs. No abre el disco.
+pub fn parse_block_io_stat(text: &str) -> Option<(u64, u64)> {
+    let mut fields = text.split_whitespace();
+    let reads = fields.next()?.parse().ok()?;
+    for _ in 0..3 {
+        fields.next()?;
+    }
+    let writes = fields.next()?.parse().ok()?;
+    Some((reads, writes))
+}
+
+fn read_block_io(device: &str) -> Option<(u64, u64)> {
+    let kname = block_kname(device);
+    if kname.is_empty() || kname.contains('/') {
+        return None;
+    }
+    let text = fs::read_to_string(format!("/sys/block/{kname}/stat")).ok()?;
+    parse_block_io_stat(&text)
+}
+
+pub fn sleep_io_advanced(baseline: (u64, u64), current: (u64, u64), elapsed_secs: i64) -> bool {
+    elapsed_secs >= 3 && (current.0 > baseline.0.saturating_add(2) || current.1 > baseline.1.saturating_add(2))
+}
+
+fn clear_sleeping(device: &str) {
+    let key = canonical_block_device(device);
+    if let Ok(mut map) = sleeping_disks().write() {
+        map.remove(&key);
+        map.remove(device);
+    }
+}
+
+fn mark_sleeping(device: &str, io_baseline: (u64, u64)) {
+    let key = canonical_block_device(device);
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = sleeping_disks().write() {
+        map.insert(
+            key,
+            SleepEntry {
+                since: unix_now(),
+                io_baseline,
+            },
+        );
+    }
+}
+
+/// Si el disco sigue en el mapa de reposo, devuelve la entrada.
+/// Si sysfs muestra E/S nueva tras unos segundos, lo da por despierto.
+fn sleeping_entry(device: &str) -> Option<SleepEntry> {
+    let key = canonical_block_device(device);
+    let entry = sleeping_disks()
+        .read()
+        .ok()
+        .and_then(|map| map.get(&key).cloned().or_else(|| map.get(device).cloned()))?;
+    let current = read_block_io(&key).unwrap_or(entry.io_baseline);
+    if sleep_io_advanced(entry.io_baseline, current, unix_now().saturating_sub(entry.since)) {
+        clear_sleeping(&key);
+        invalidate_drive_telemetry(&key);
+        return None;
+    }
+    Some(entry)
+}
+
+pub fn device_is_sleeping(device: &str) -> bool {
+    sleeping_entry(device).is_some()
+}
+
+pub fn drive_is_sleeping(nas_root: &Path, name: &str) -> bool {
+    mapped_drive_device(nas_root, name)
+        .map(|device| device_is_sleeping(&device))
+        .unwrap_or(false)
+}
+
+pub fn remember_drive_space(name: &str, total: u64, free: u64, avail: u64) {
+    if let Ok(mut cache) = drive_space_cache().lock() {
+        cache.insert(name.to_string(), (total, free, avail));
+    }
+}
+
+pub fn remembered_drive_space(name: &str) -> Option<(u64, u64, u64)> {
+    drive_space_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(name).copied())
 }
 
 pub fn invalidate_drive_telemetry(device: &str) {
@@ -98,9 +231,11 @@ pub fn drive_identity(nas_root: &Path, name: &str) -> DriveIdentity {
                     return identity;
                 }
             }
-            if let Some(identity) = identity_from_smartctl(&mapped.device) {
-                if !identity.serial.is_empty() {
-                    return identity;
+            if !device_is_sleeping(&mapped.device) {
+                if let Some(identity) = identity_from_smartctl(&mapped.device) {
+                    if !identity.serial.is_empty() {
+                        return identity;
+                    }
                 }
             }
             if let Some(uuid) = partition_uuid(&mapped.partition) {
@@ -262,6 +397,10 @@ fn store_telemetry(device: &str, power_state: String, temperature_c: Option<i64>
 }
 
 fn read_drive_telemetry(device: &str) -> (String, Option<i64>) {
+    if device_is_sleeping(device) {
+        store_telemetry(device, "standby".into(), None);
+        return ("standby".into(), None);
+    }
     let power_state = read_power_state(device);
     let temperature_c = if power_state == "standby" {
         None
@@ -282,7 +421,9 @@ fn schedule_telemetry_refresh(device: String) {
         }
     }
     thread::spawn(move || {
-        let _ = read_drive_telemetry(&device);
+        if !device_is_sleeping(&device) {
+            let _ = read_drive_telemetry(&device);
+        }
         if let Ok(mut refreshing) = telemetry_refreshing().lock() {
             refreshing.remove(&device);
         }
@@ -293,6 +434,9 @@ fn drive_telemetry_now(nas_root: &Path, name: &str) -> (String, Option<i64>) {
     let Some(device) = mapped_drive_device(nas_root, name) else {
         return ("unknown".into(), None);
     };
+    if device_is_sleeping(&device) {
+        return ("standby".into(), None);
+    }
     if let Some(hit) = cached_telemetry(&device) {
         if hit.at.elapsed() < TELEMETRY_TTL {
             return (hit.power_state, hit.temperature_c);
@@ -307,6 +451,9 @@ pub fn drive_listing_telemetry(nas_root: &Path, name: &str) -> (String, Option<i
     let Some(device) = mapped_drive_device(nas_root, name) else {
         return ("unknown".into(), None);
     };
+    if device_is_sleeping(&device) {
+        return ("standby".into(), None);
+    }
     match cached_telemetry(&device) {
         Some(hit) => {
             if hit.at.elapsed() >= TELEMETRY_TTL {
@@ -321,10 +468,23 @@ pub fn drive_listing_telemetry(nas_root: &Path, name: &str) -> (String, Option<i
     }
 }
 
+pub fn drive_listing_sleeping(nas_root: &Path, name: &str, power_state: &str) -> bool {
+    power_state == "standby" || drive_is_sleeping(nas_root, name)
+}
+
 pub fn smart_report(nas_root: &Path, name: &str) -> Result<SmartReport, String> {
     let mapped = resolve_drive_device(nas_root, name)?;
-    let power_state = read_power_state(&mapped.device);
-    if power_state == "standby" {
+    let was_sleeping = device_is_sleeping(&mapped.device);
+    if was_sleeping {
+        clear_sleeping(&mapped.device);
+        invalidate_drive_telemetry(&mapped.device);
+    }
+    let power_state = if was_sleeping {
+        "active".into()
+    } else {
+        read_power_state(&mapped.device)
+    };
+    if !was_sleeping && power_state == "standby" {
         let mut report = unavailable_report(
             &mapped,
             &power_state,
@@ -356,6 +516,9 @@ pub fn smart_report(nas_root: &Path, name: &str) -> Result<SmartReport, String> 
                 );
                 report.model = sysfs_model(&mapped.device);
                 report.capacity_bytes = sysfs_capacity(&mapped.device);
+                if was_sleeping {
+                    report.message = format!("{} La lectura SMART puede despertar el disco.", report.message);
+                }
                 return Ok(report);
             }
         },
@@ -369,24 +532,49 @@ pub fn smart_report(nas_root: &Path, name: &str) -> Result<SmartReport, String> 
         report.model = sysfs_model(&mapped.device);
         return Ok(report);
     }
-    Ok(parse_smart_report(&mapped, &json, &power_state))
+    let mut report = parse_smart_report(&mapped, &json, &power_state);
+    if was_sleeping {
+        report.message = "La lectura SMART puede despertar el disco.".into();
+    }
+    Ok(report)
+}
+
+fn command_succeeds(program: &str, args: &[&str]) -> bool {
+    command_exists(program)
+        && Command::new(program)
+            .args(args)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+}
+
+fn stop_disk(device: &str) -> bool {
+    command_succeeds("sdparm", &["--command=stop", device])
+        || command_succeeds("sg_start", &["--stop", device])
+        || command_succeeds("hdparm", &["-y", device])
+}
+
+fn start_disk(device: &str) -> bool {
+    command_succeeds("sdparm", &["--command=start", device])
+        || command_succeeds("sg_start", &["--start", device])
+}
+
+fn remember_standby(device: &str) {
+    thread::sleep(Duration::from_millis(400));
+    let baseline = read_block_io(device).unwrap_or((0, 0));
+    mark_sleeping(device, baseline);
+    store_telemetry(device, "standby".into(), None);
 }
 
 pub fn standby_drive(nas_root: &Path, name: &str) -> Result<(String, String), String> {
     let mapped = require_independent_disk(nas_root, name)?;
     let _ = Command::new("sync").status();
-    if command_exists("hdparm") {
-        let output = Command::new("hdparm")
-            .args(["-y", &mapped.device])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if output.status.success() {
-            invalidate_drive_telemetry(&mapped.device);
-            return Ok((
-                "standby".into(),
-                format!("{} quedó en reposo.", mapped.device),
-            ));
-        }
+    if stop_disk(&mapped.device) {
+        remember_standby(&mapped.device);
+        return Ok((
+            "standby".into(),
+            format!("{} quedó en reposo.", mapped.device),
+        ));
     }
     if command_exists("smartctl") {
         for sat in [true, false] {
@@ -397,7 +585,7 @@ pub fn standby_drive(nas_root: &Path, name: &str) -> Result<(String, String), St
             }
             cmd.arg(&mapped.device);
             if cmd.status().map(|status| status.success()).unwrap_or(false) {
-                invalidate_drive_telemetry(&mapped.device);
+                remember_standby(&mapped.device);
                 return Ok((
                     "standby".into(),
                     format!("{} quedó en reposo.", mapped.device),
@@ -405,12 +593,18 @@ pub fn standby_drive(nas_root: &Path, name: &str) -> Result<(String, String), St
             }
         }
     }
-    Err("No se pudo dormir el disco. Hace falta hdparm o smartctl, y permisos sobre el dispositivo.".into())
+    Err("No se pudo dormir el disco. Hace falta sdparm, sg_start o hdparm, y permisos sobre el dispositivo.".into())
 }
 
 pub fn wake_drive(nas_root: &Path, name: &str) -> Result<(String, String), String> {
     let mapped = require_independent_disk(nas_root, name)?;
-    let mut woke = false;
+    clear_sleeping(&mapped.device);
+    invalidate_drive_telemetry(&mapped.device);
+    let mut woke = start_disk(&mapped.device);
+    if !mapped.mountpoint.is_empty() {
+        woke = fs::read_dir(&mapped.mountpoint).is_ok() || woke;
+        let _ = fs::metadata(&mapped.mountpoint);
+    }
     if mapped.device.starts_with("/dev/") {
         let output = Command::new("dd")
             .args([
@@ -421,14 +615,11 @@ pub fn wake_drive(nas_root: &Path, name: &str) -> Result<(String, String), Strin
                 "iflag=direct",
             ])
             .output();
-        woke = output.map(|out| out.status.success()).unwrap_or(false);
+        woke = output.map(|out| out.status.success()).unwrap_or(false) || woke;
     }
-    if !woke {
-        woke = fs::read_dir(&mapped.mountpoint).is_ok();
-    }
-    if !woke && command_exists("sg_start") {
-        woke = Command::new("sg_start")
-            .args(["--start", &mapped.device])
+    if !woke && command_exists("smartctl") {
+        woke = Command::new("smartctl")
+            .args(["-i", &mapped.device])
             .status()
             .map(|status| status.success())
             .unwrap_or(false);
@@ -436,15 +627,12 @@ pub fn wake_drive(nas_root: &Path, name: &str) -> Result<(String, String), Strin
     if !woke {
         return Err("No se pudo despertar el disco.".into());
     }
-    invalidate_drive_telemetry(&mapped.device);
     let state = read_power_state(&mapped.device);
     if state == "standby" {
         return Err("El disco sigue en reposo después de intentar despertarlo.".into());
     }
-    Ok((
-        if state == "unknown" { "active".into() } else { state },
-        format!("{} está activo otra vez.", mapped.device),
-    ))
+    store_telemetry(&mapped.device, "active".into(), None);
+    Ok(("active".into(), format!("{} está activo otra vez.", mapped.device)))
 }
 
 pub fn unmount_drive(nas_root: &Path, name: &str) -> Result<(bool, String), String> {
@@ -464,7 +652,11 @@ pub fn unmount_drive(nas_root: &Path, name: &str) -> Result<(bool, String), Stri
         });
     }
     let spun = spin_down_after_unmount(&mapped.device);
-    invalidate_drive_telemetry(&mapped.device);
+    if spun {
+        remember_standby(&mapped.device);
+    } else {
+        invalidate_drive_telemetry(&mapped.device);
+    }
     Ok((
         spun,
         if spun {
@@ -535,6 +727,9 @@ pub fn parent_disk(partition: &str) -> String {
     if name.is_empty() {
         return partition.to_string();
     }
+    if let Some(parent) = parent_disk_from_sysfs(name) {
+        return parent;
+    }
     if let Ok(output) = Command::new("lsblk")
         .args(["-no", "pkname", &format!("/dev/{name}")])
         .output()
@@ -547,6 +742,20 @@ pub fn parent_disk(partition: &str) -> String {
         }
     }
     format!("/dev/{}", strip_partition_suffix(name))
+}
+
+fn parent_disk_from_sysfs(name: &str) -> Option<String> {
+    let sys = PathBuf::from(format!("/sys/class/block/{name}"));
+    if !sys.exists() {
+        return None;
+    }
+    if sys.join("partition").exists() {
+        let parent = fs::canonicalize(&sys).ok()?.parent()?.file_name()?.to_string_lossy().to_string();
+        if !parent.is_empty() {
+            return Some(format!("/dev/{parent}"));
+        }
+    }
+    Some(format!("/dev/{name}"))
 }
 
 pub fn strip_partition_suffix(name: &str) -> String {
@@ -865,17 +1074,11 @@ pub fn parse_power_state(text: &str) -> String {
 }
 
 fn spin_down_after_unmount(device: &str) -> bool {
-    if command_exists("hdparm") {
-        for flag in ["-Y", "-y"] {
-            if Command::new("hdparm")
-                .args([flag, device])
-                .status()
-                .map(|status| status.success())
-                .unwrap_or(false)
-            {
-                return true;
-            }
-        }
+    if stop_disk(device) {
+        return true;
+    }
+    if command_succeeds("hdparm", &["-Y", device]) {
+        return true;
     }
     if command_exists("smartctl") {
         for sat in [true, false] {
@@ -959,6 +1162,16 @@ mod tests {
         assert_eq!(parse_power_state("drive state is:  active/idle"), "active");
         assert_eq!(parse_power_state("drive state is:  standby"), "standby");
         assert_eq!(parse_power_state("SG_IO"), "unknown");
+    }
+
+    #[test]
+    fn lee_contadores_sysfs_sin_tocar_el_disco() {
+        let stat = "10 0 80 4 3 0 24 1 0 5 5";
+        assert_eq!(parse_block_io_stat(stat), Some((10, 3)));
+        assert!(!sleep_io_advanced((10, 3), (12, 5), 8));
+        assert!(sleep_io_advanced((10, 3), (13, 3), 3));
+        assert!(sleep_io_advanced((10, 3), (10, 6), 4));
+        assert!(!sleep_io_advanced((10, 3), (20, 20), 2));
     }
 
     #[test]

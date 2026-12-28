@@ -103,6 +103,8 @@ PACKAGES=(
   unzip
   smartmontools
   hdparm
+  sdparm
+  sg3-utils
   wireguard-tools
   openresolv
   ntfs-3g

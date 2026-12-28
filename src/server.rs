@@ -675,11 +675,18 @@ fn nas_drives_json_with_catalog(root: &FsPath, catalog: Option<&DriveCatalog>) -
             if !path.is_dir() {
                 continue;
             }
-            let (total, free, avail) = space_for_path(&path).unwrap_or((0, 0, 0));
             let name = entry.file_name().to_string_lossy().to_string();
             let mount = mount_for_path(&mounts, &path);
             let folder = rel_of(root, &path.canonicalize().unwrap_or(path.clone()));
             let (power_state, temperature_c) = disk::drive_listing_telemetry(root, &folder);
+            let sleeping = disk::drive_listing_sleeping(root, &folder, &power_state);
+            let (total, free, avail) = if sleeping {
+                disk::remembered_drive_space(&folder).unwrap_or((0, 0, 0))
+            } else {
+                let space = space_for_path(&path).unwrap_or((0, 0, 0));
+                disk::remember_drive_space(&folder, space.0, space.1, space.2);
+                space
+            };
             let catalog_status = catalog.and_then(|item| item.status_for_mount(&folder));
             drives.push(json!({
                 "name": mount.map(|m| if m.label.is_empty() { name.clone() } else { m.label.clone() }).unwrap_or(name),
@@ -690,6 +697,7 @@ fn nas_drives_json_with_catalog(root: &FsPath, catalog: Option<&DriveCatalog>) -
                 "used_bytes": total.saturating_sub(avail.max(free)),
                 "power_state": power_state,
                 "temperature_c": temperature_c,
+                "sleeping": sleeping,
                 "serial": catalog_status.as_ref().map(|item| item.0.clone()).unwrap_or_default(),
                 "model": catalog_status.as_ref().map(|item| item.1.clone()).unwrap_or_default(),
                 "indexing": catalog_status.as_ref().map(|item| item.2).unwrap_or(false),

@@ -735,6 +735,15 @@ html.tv .file-row { min-height: 72px; }
 }
 .drive-index-status { margin-top: 6px; font-size: 0.82rem; }
 .drive-card-offline { opacity: 0.92; }
+.drive-card.is-sleeping {
+  background: color-mix(in srgb, #7d8ec8 14%, var(--md-sys-color-surface-container));
+  border: 1px solid color-mix(in srgb, #9aabd8 55%, var(--md-sys-color-outline-variant));
+  color: color-mix(in srgb, var(--md-sys-color-on-surface) 88%, #d5dbf2);
+}
+.drive-card.is-sleeping .muted { color: #c3c9e0; }
+.drive-card.is-sleeping .drive-menu-btn {
+  background: color-mix(in srgb, #7d8ec8 22%, var(--md-sys-color-surface-container-highest));
+}
 .drive-offline-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .offline-pill {
   display: inline-flex; align-items: center; min-height: 28px; padding: 0 10px;
@@ -779,7 +788,11 @@ body.system-status-open { overflow: hidden; }
 }
 .temp-pill.warm { background: color-mix(in srgb, var(--md-sys-color-tertiary) 22%, transparent); color: var(--md-sys-color-tertiary); }
 .temp-pill.hot { background: color-mix(in srgb, var(--md-sys-color-error) 22%, transparent); color: var(--md-sys-color-error); }
-.temp-pill.sleep { background: var(--md-sys-color-surface-container-highest); color: var(--md-sys-color-on-surface-variant); }
+.temp-pill.sleep {
+  background: color-mix(in srgb, #8ea0d8 32%, transparent);
+  color: #e4e8fb;
+  font-weight: 650;
+}
 .files-iconbar { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-bottom: 10px; }
 .files-iconbar .icon-btn { width: 44px; height: 44px; }
 .history-pop {

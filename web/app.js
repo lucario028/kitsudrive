@@ -1143,9 +1143,13 @@ function formatModified(ts) {
   return date.toLocaleString("es", { dateStyle: "short", timeStyle: "short" });
 }
 
+function driveIsSleeping(drive) {
+  return drive.sleeping === true || (drive.power_state || "") === "standby";
+}
+
 function driveTempPill(drive) {
-  if ((drive.power_state || "") === "standby") {
-    return `<span class="temp-pill sleep">En reposo</span>`;
+  if (driveIsSleeping(drive)) {
+    return `<span class="temp-pill sleep">🌙 Dormido</span>`;
   }
   if (drive.temperature_c == null || drive.temperature_c === "") return "";
   const temp = Number(drive.temperature_c);
@@ -1162,7 +1166,8 @@ function driveIndexLabel(drive) {
 
 function driveCardHtml(d) {
   const used = (d.total_bytes || 0) - (d.free_bytes || 0);
-  return `<article class="card drive-card">
+  const sleeping = driveIsSleeping(d);
+  return `<article class="card drive-card${sleeping ? " is-sleeping" : ""}">
     <button class="drive-open" data-drive="${esc(d.path)}" type="button">
       <strong>${esc(d.name)}</strong>
       <div class="drive-space-row">
@@ -1172,7 +1177,7 @@ function driveCardHtml(d) {
       ${bar(used, d.total_bytes)}
       <div class="muted drive-index-status">${esc(driveIndexLabel(d))}</div>
     </button>
-    <button type="button" class="icon-btn drive-menu-btn" data-drive-menu="${esc(d.path)}" data-drive-name="${esc(d.name)}" data-drive-serial="${esc(d.serial || "")}" data-drive-power="${esc(d.power_state || "")}" aria-label="Acciones de ${esc(d.name)}" title="Más"><span class="material-symbols-rounded">more_vert</span></button>
+    <button type="button" class="icon-btn drive-menu-btn" data-drive-menu="${esc(d.path)}" data-drive-name="${esc(d.name)}" data-drive-serial="${esc(d.serial || "")}" data-drive-power="${esc(sleeping ? "standby" : (d.power_state || ""))}" aria-label="Acciones de ${esc(d.name)}" title="Más"><span class="material-symbols-rounded">more_vert</span></button>
   </article>`;
 }
 
@@ -6480,7 +6485,7 @@ async function openItemDetails(entry) {
 function openDriveMenu(path, name, serial, power) {
   const powerAction = power === "standby"
     ? `<button type="button" class="choice" data-drive-act="wake">Despertar disco</button>`
-    : `<button type="button" class="choice" data-drive-act="sleep">Dormir disco (Standby)</button>`;
+    : `<button type="button" class="choice" data-drive-act="sleep">Dormir disco</button>`;
   openActionScreen({
     title: name || path,
     primary: "Cerrar",
@@ -6563,9 +6568,15 @@ function openOfflineDriveMenu(serial) {
 }
 
 async function runDriveAction(path, action) {
+  const drive = ((state.nas && state.nas.drives) || []).find((item) => item.path === path);
+  const name = (drive && drive.name) || path;
+  if (action === "standby") toast(`Durmiendo ${name}…`);
+  if (action === "wake") toast(`Despertando ${name}…`);
   try {
     const data = await api(`/api/v1/nas/drives/${encodeURIComponent(path)}/${action}`, { method: "POST" });
-    toast(data.message || "Listo");
+    if (action === "standby") toast(`${name} está dormido`);
+    else if (action === "wake") toast(`${name} está despierto`);
+    else toast(data.message || "Listo");
     await refreshNas();
     renderNas();
   } catch (err) {

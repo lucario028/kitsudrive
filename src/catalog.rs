@@ -123,7 +123,21 @@ impl DriveCatalog {
             let mut inner = self.inner.lock().unwrap();
             let mut online = HashMap::new();
             for mount in &mounts {
-                let identity = disk::drive_identity(&self.nas_root, &mount.name);
+                let sleeping = disk::drive_is_sleeping(&self.nas_root, &mount.name);
+                let identity = if sleeping {
+                    let serial = inner
+                        .online
+                        .iter()
+                        .find(|(_, name)| name.as_str() == mount.name)
+                        .map(|(serial, _)| serial.clone())
+                        .unwrap_or_default();
+                    disk::DriveIdentity {
+                        serial,
+                        model: String::new(),
+                    }
+                } else {
+                    disk::drive_identity(&self.nas_root, &mount.name)
+                };
                 let serial = if identity.serial.is_empty() {
                     continue;
                 } else {
@@ -145,8 +159,10 @@ impl DriveCatalog {
                     };
                     existing.last_label = mount.label.clone();
                     existing.last_mount_name = mount.name.clone();
-                    existing.total_bytes = mount.total_bytes;
-                    existing.free_bytes = mount.free_bytes;
+                    if mount.total_bytes > 0 || !disk::drive_is_sleeping(&self.nas_root, &mount.name) {
+                        existing.total_bytes = mount.total_bytes;
+                        existing.free_bytes = mount.free_bytes;
+                    }
                     existing.last_seen = now;
                 } else {
                     inner.index.drives.push(CatalogDrive {
@@ -226,6 +242,9 @@ impl DriveCatalog {
             .ok_or_else(|| "Ese disco no está conectado".to_string())?;
         if mount.is_empty() {
             return Err("Ese disco no está conectado".into());
+        }
+        if disk::drive_is_sleeping(&self.nas_root, &mount) {
+            return Err("El disco está dormido. Despiértalo para actualizar el catálogo.".into());
         }
         if inner.indexing.as_deref() != Some(serial.as_str())
             && !inner.queue.iter().any(|item| item == &serial)
@@ -348,6 +367,9 @@ impl DriveCatalog {
         let Some(mount_name) = mount_name else {
             return;
         };
+        if disk::drive_is_sleeping(&self.nas_root, &mount_name) {
+            return;
+        }
         let root = self.nas_root.join(&mount_name);
         let tree = walk_tree(&root, &mount_name);
         let (files, dirs) = count_tree(&tree);
@@ -404,7 +426,13 @@ fn current_mounts(nas_root: &Path) -> Vec<MountInfoLite> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        let (total, free, avail) = space_for_path(&path).unwrap_or((0, 0, 0));
+        let (total, free, avail) = if disk::drive_is_sleeping(nas_root, &name) {
+            disk::remembered_drive_space(&name).unwrap_or((0, 0, 0))
+        } else {
+            let space = space_for_path(&path).unwrap_or((0, 0, 0));
+            disk::remember_drive_space(&name, space.0, space.1, space.2);
+            space
+        };
         mounts.push(MountInfoLite {
             label: name.clone(),
             name,

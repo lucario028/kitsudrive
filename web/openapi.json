@@ -47,7 +47,7 @@
       }
     },
     "/api/v1/nas/drives": {
-      "get": { "summary": "Discos bajo la raíz NAS con espacio, power_state (active, standby o unknown) y temperature_c opcional. La temperatura se lee con smartctl -n standby y no despierta un disco en reposo; la lectura se cachea unos 25 s.", "responses": { "200": { "description": "Lista de discos" }, "401": { "description": "Sin token" } } }
+      "get": { "summary": "Discos bajo la raíz NAS con espacio, power_state (active, standby o unknown), sleeping y temperature_c opcional. Un disco dormido se consulta solo por sysfs para no despertarlo; la temperatura se lee con smartctl -n standby y la lectura se cachea unos 25 s.", "responses": { "200": { "description": "Lista de discos" }, "401": { "description": "Sin token" } } }
     },
     "/api/v1/nas/drives/{name}/smart": {
       "get": { "summary": "Informe SMART del disco. Si está en reposo no lo despierta.", "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Informe SMART" }, "400": { "description": "Unidad inválida" } } }
