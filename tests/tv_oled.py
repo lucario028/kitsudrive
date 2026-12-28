@@ -161,7 +161,7 @@ def check_preplay(browser):
         }"""
     )
     assert layout["bg"] in ("rgb(0, 0, 0)", "rgba(0, 0, 0, 1)"), layout
-    assert layout["shellWidth"] <= 820.5, layout
+    assert layout["shellWidth"] > layout["viewW"] * 0.9, layout
     assert abs(layout["shellCenterX"] - layout["viewW"] / 2) < 24, layout
     assert abs(layout["shellCenterY"] - layout["viewH"] / 2) < 80, layout
     assert layout["playH"] >= 56, layout

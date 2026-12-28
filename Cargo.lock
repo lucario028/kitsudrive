@@ -2350,6 +2350,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "flate2",
  "futures-util",
  "http",
  "http-body-util",

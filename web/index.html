@@ -143,53 +143,63 @@
   <div id="player" class="player hidden">
     <div id="player-setup" class="player-preplay">
       <div class="preplay-shell">
-        <div class="player-head">
-          <button type="button" id="player-close" class="icon-btn" aria-label="Cerrar"><span class="material-symbols-rounded">close</span></button>
-          <strong id="player-title"></strong>
-          <button type="button" id="player-cast" class="icon-btn" aria-label="Emitir" title="Emitir"><span class="material-symbols-rounded">cast</span></button>
-        </div>
-        <div id="player-meta-pills" class="meta-pills" aria-live="polite"></div>
-        <button type="button" class="ficha-toggle" id="player-ficha-toggle" aria-expanded="false" aria-controls="player-ficha">Ficha técnica</button>
-        <div id="player-ficha" class="ficha-tecnica hidden"></div>
-        <div id="player-preplay-spin" class="preplay-spin hidden" role="status" aria-label="Cargando pistas">
-          <span class="spinner"></span>
-        </div>
-        <div id="player-body"></div>
-        <div id="player-setup-seek" class="hidden">
-          <strong id="player-setup-time" class="hidden">00:00 / 00:00</strong>
-          <span class="muted hidden" id="player-setup-preview"></span>
-          <input type="range" id="player-setup-bar" class="hidden" min="0" max="0" step="1" value="0" aria-label="Minuto inicial">
-          <input class="field hidden" id="player-setup-goto" inputmode="numeric" placeholder="mm:ss" autocomplete="off">
-          <button type="button" class="hidden" id="player-setup-goto-btn">Ir</button>
-        </div>
-        <div id="player-controls" class="player-preplay-controls hidden">
-          <div>
-            <div class="muted preplay-label">Audio</div>
-            <div id="player-preplay-audio" class="choice-list"></div>
-            <select class="field hidden" id="player-audio"></select>
+        <aside class="preplay-specs" aria-label="Ficha técnica">
+          <h2>Ficha técnica</h2>
+          <button type="button" class="ficha-toggle" id="player-ficha-toggle" aria-expanded="false" aria-controls="player-ficha">Ficha técnica</button>
+          <div id="player-ficha" class="ficha-tecnica hidden"></div>
+        </aside>
+        <div class="preplay-main">
+          <div class="player-head">
+            <button type="button" id="player-close" class="preplay-back" aria-label="Atrás" title="Atrás">
+              <span class="material-symbols-rounded">arrow_back</span>
+              <span>Atrás</span>
+            </button>
+            <button type="button" id="player-cast" class="icon-btn" aria-label="Emitir" title="Emitir"><span class="material-symbols-rounded">cast</span></button>
           </div>
-          <div>
-            <div class="muted preplay-label">Subtítulos</div>
-            <div id="player-preplay-subs" class="choice-list"></div>
-            <select class="field hidden" id="player-subs"></select>
-          </div>
-          <select class="field hidden" id="player-mode">
-            <option value="remux">Remux</option>
-            <option value="vaapi">Compatibilidad</option>
-          </select>
-          <button type="button" class="btn" id="player-play">Reproducir</button>
-          <div id="player-subs-wait" class="preplay-spin hidden" role="status" aria-live="polite">
+          <h1 id="player-title" class="preplay-title"></h1>
+          <div id="player-meta-pills" class="meta-pills" aria-live="polite"></div>
+          <div id="player-preplay-spin" class="preplay-spin hidden" role="status" aria-label="Cargando pistas">
             <span class="spinner"></span>
-            <span>Preparando subtítulos…</span>
           </div>
-          <button type="button" class="btn ghost" id="player-problems">¿Problemas al reproducir?</button>
-          <div id="player-problem-box" class="hidden">
-            <button type="button" class="choice" id="player-live-transcode">Transcodificar en vivo</button>
-            <button type="button" class="choice" id="player-pretranscode">Preparar MP4 completo</button>
-            <div id="player-pretranscode-progress" class="hidden">
-              <div class="bar"><span id="player-pretranscode-bar"></span></div>
-              <div class="muted" id="player-pretranscode-label">Preparando…</div>
-              <button type="button" class="btn small ghost" id="player-pretranscode-cancel">Cancelar</button>
+          <div id="player-body"></div>
+          <div id="player-setup-seek" class="hidden">
+            <strong id="player-setup-time" class="hidden">00:00 / 00:00</strong>
+            <span class="muted hidden" id="player-setup-preview"></span>
+            <input type="range" id="player-setup-bar" class="hidden" min="0" max="0" step="1" value="0" aria-label="Minuto inicial">
+            <input class="field hidden" id="player-setup-goto" inputmode="numeric" placeholder="mm:ss" autocomplete="off">
+            <button type="button" class="hidden" id="player-setup-goto-btn">Ir</button>
+          </div>
+          <div id="player-controls" class="player-preplay-controls hidden">
+            <div>
+              <div class="muted preplay-label">Audio</div>
+              <div id="player-preplay-audio" class="choice-list"></div>
+              <select class="field hidden" id="player-audio"></select>
+            </div>
+            <div>
+              <div class="muted preplay-label">Subtítulos</div>
+              <div id="player-preplay-subs" class="choice-list"></div>
+              <select class="field hidden" id="player-subs"></select>
+            </div>
+            <select class="field hidden" id="player-mode">
+              <option value="remux">Remux</option>
+              <option value="vaapi">Compatibilidad</option>
+            </select>
+            <div class="preplay-actions">
+              <button type="button" class="btn" id="player-play">Reproducir</button>
+              <button type="button" class="btn ghost" id="player-problems">¿Problemas al reproducir?</button>
+            </div>
+            <div id="player-subs-wait" class="preplay-spin hidden" role="status" aria-live="polite">
+              <span class="spinner"></span>
+              <span>Preparando subtítulos…</span>
+            </div>
+            <div id="player-problem-box" class="hidden">
+              <button type="button" class="choice" id="player-live-transcode">Transcodificar en vivo</button>
+              <button type="button" class="choice" id="player-pretranscode">Preparar MP4 completo</button>
+              <div id="player-pretranscode-progress" class="hidden">
+                <div class="bar"><span id="player-pretranscode-bar"></span></div>
+                <div class="muted" id="player-pretranscode-label">Preparando…</div>
+                <button type="button" class="btn small ghost" id="player-pretranscode-cancel">Cancelar</button>
+              </div>
             </div>
           </div>
         </div>
@@ -208,7 +218,7 @@
       <video id="player-video" playsinline webkit-playsinline tabindex="-1" disableRemotePlayback disablePictureInPicture controlslist="nodownload noremoteplayback noplaybackrate"></video>
       <div id="player-buffer" class="player-buffer hidden" role="status" aria-live="polite">
         <span class="spinner"></span>
-        <span>Cargando…</span>
+        <span id="player-buffer-label">Cargando…</span>
       </div>
       <div id="player-subs-overlay" class="player-subs player-subtitles-overlay" aria-live="off"></div>
       <div id="player-flash" class="player-flash hidden"></div>
@@ -451,6 +461,7 @@
   </div>
 
   <div id="drive-screen" class="drive-screen hidden" role="dialog" aria-modal="true"></div>
+  <div id="system-status-screen" class="system-status-screen hidden" role="main" aria-label="Estado del Mini PC"></div>
 
   <div id="action-modal" class="modal hidden">
     <div class="modal-card" id="action-card">

@@ -46,6 +46,17 @@ const state = {
   playerSubPrefetch: null,
   playerStarting: false,
   playerBuffering: false,
+  userPaused: false,
+  playerWatchdog: null,
+  playerRetryTimer: null,
+  playerRetryCount: 0,
+  playerRecovering: false,
+  playerStreamLoading: false,
+  preparingSubtitles: false,
+  playerHlsPlaybackStarted: false,
+  playerSmoothSince: 0,
+  playerLastBufferedEnd: 0,
+  playerFinished: false,
   uploadXhr: null,
   fichaOpen: false,
   panelFichaOpen: false,
@@ -66,6 +77,9 @@ const state = {
   drives: { source: "openlist", path: "/", mode: "files", entries: [], selected: new Set(), crumbs: [{ path: "/", name: "Inicio" }], browseError: "", query: "", link: "" },
   cloudLevel: "providers",
   cloudEdit: "",
+  cloudAccountId: "",
+  cloudAdding: false,
+  cloudEditReturn: "providers",
   nasNav: { stack: [""], index: 0 },
   queueDetailId: "",
   queueDetailTab: "resumen",
@@ -170,6 +184,7 @@ function setTab(tab, fromHistory) {
     state.activityPane = "copias";
     tab = "actividad";
   }
+  if (tab !== "ajustes") closeSystemStatus(false);
   state.tab = tab;
   document.querySelectorAll(".tab").forEach((el) => el.classList.toggle("active", el.id === `tab-${tab}`));
   document.querySelectorAll(".nav-btn").forEach((el) => el.classList.toggle("active", el.dataset.tab === tab));
@@ -290,12 +305,18 @@ async function boot() {
   $("player-mode").addEventListener("change", () => syncPlayerTrackSelects("mode"));
   $("player-stage-audio").addEventListener("change", () => {
     syncPlayerTrackSelects("stage-audio");
-    if (state.playerStarted) loadPlayerStream(playerRealTime());
+    if (state.playerStarted) {
+      cancelPlayerRetry();
+      loadPlayerStream(playerRealTime());
+    }
   });
   $("player-stage-mode").addEventListener("change", () => {
     syncPlayerTrackSelects("stage-mode");
     renderMediaMeta();
-    if (state.playerStarted) loadPlayerStream(playerRealTime());
+    if (state.playerStarted) {
+      cancelPlayerRetry();
+      loadPlayerStream(playerRealTime());
+    }
   });
   $("player-stage-subs").addEventListener("change", () => {
     syncPlayerTrackSelects("stage-subs");
@@ -303,8 +324,11 @@ async function boot() {
     if (state.playerStarted) applySubtitle();
   });
   bindPlayerStageEvents();
+  document.addEventListener("keydown", onPlayerBackCapture, true);
   document.addEventListener("keydown", onAppKeydown);
   window.addEventListener("popstate", onAppPopState);
+  window.addEventListener("resize", syncPreplayFicha);
+  bindPlayerMediaSession();
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && state.token) {
       refreshExtractJobs(true);
@@ -312,8 +336,14 @@ async function boot() {
     }
   });
   document.addEventListener("cursorStateChange", onCursorStateChange);
-  document.addEventListener("fullscreenchange", syncPlayerFullscreenButton);
-  document.addEventListener("webkitfullscreenchange", syncPlayerFullscreenButton);
+  document.addEventListener("fullscreenchange", () => {
+    syncPlayerFullscreenButton();
+    syncPlayerEscapeLock();
+  });
+  document.addEventListener("webkitfullscreenchange", () => {
+    syncPlayerFullscreenButton();
+    syncPlayerEscapeLock();
+  });
   $("extract-cancel").addEventListener("click", closeExtract);
   $("extract-form").addEventListener("submit", submitExtract);
   $("extract-browse").addEventListener("click", () => openPicker("extract-dest", false));
@@ -404,8 +434,43 @@ async function refreshQueues(silent) {
   }
 }
 
+function offlineNasParts(path) {
+  const raw = path || "";
+  if (!raw.startsWith("offline/")) return null;
+  const rest = raw.slice("offline/".length);
+  const slash = rest.indexOf("/");
+  if (slash < 0) return { serial: rest, rel: "" };
+  return { serial: rest.slice(0, slash), rel: rest.slice(slash + 1) };
+}
+
+function nasIsOffline() {
+  return !!offlineNasParts(state.nasPath);
+}
+
 async function refreshNas() {
+  const offline = offlineNasParts(state.nasPath);
+  if (offline) {
+    const listed = await api(`/api/v1/nas/catalog/${encodeURIComponent(offline.serial)}/list?path=${encodeURIComponent(offline.rel)}`);
+    state.nas = {
+      path: state.nasPath,
+      offline: true,
+      serial: offline.serial,
+      model: listed.model || "",
+      label: listed.label || offline.serial,
+      drives: (state.nas && state.nas.drives) || [],
+      entries: (listed.entries || []).map((entry) => ({
+        ...entry,
+        path: `offline/${offline.serial}/${entry.path}`,
+      })),
+    };
+    return;
+  }
   state.nas = await api(`/api/v1/nas/list?path=${encodeURIComponent(state.nasPath)}`);
+  try {
+    state.catalog = await api("/api/v1/nas/catalog");
+  } catch (_) {
+    state.catalog = state.catalog || { drives: [] };
+  }
   scheduleDriveTelemetryRefresh();
 }
 
@@ -417,7 +482,7 @@ function scheduleDriveTelemetryRefresh() {
       if (!state.nas) return;
       state.nas.drives = data.drives || [];
       renderRailDrives();
-      if (state.tab === "nas" && !state.nasPath) renderNasList();
+      if (state.tab === "nas" && !state.nasPath) renderNas();
     } catch (_) {}
   }, 1800);
 }
@@ -539,7 +604,13 @@ function render() {
   if (state.tab === "drives") renderDrives();
   if (state.tab === "nas") renderNas();
   if (state.tab === "actividad" || state.tab === "extracciones") renderActividad();
-  if (state.tab === "ajustes") renderSettings();
+  if (state.tab === "ajustes") {
+    renderSettings();
+    refreshSystemStatusGlance();
+  } else {
+    closeSystemStatus(false);
+    stopSystemStatusPoll();
+  }
 }
 
 function bar(used, total, level) {
@@ -1058,6 +1129,12 @@ function driveTempPill(drive) {
   return `<span class="temp-pill ${level}">${Math.round(temp)} °C</span>`;
 }
 
+function driveIndexLabel(drive) {
+  if (drive.indexing) return "Indexando catálogo…";
+  if (drive.indexed_at) return "Catálogo al día";
+  return "Catálogo pendiente";
+}
+
 function driveCardHtml(d) {
   const used = (d.total_bytes || 0) - (d.free_bytes || 0);
   return `<article class="card drive-card">
@@ -1068,8 +1145,30 @@ function driveCardHtml(d) {
         ${driveTempPill(d)}
       </div>
       ${bar(used, d.total_bytes)}
+      <div class="muted drive-index-status">${esc(driveIndexLabel(d))}</div>
     </button>
-    <button type="button" class="icon-btn" data-drive-menu="${esc(d.path)}" data-drive-name="${esc(d.name)}" aria-label="Acciones de ${esc(d.name)}" title="Más"><span class="material-symbols-rounded">more_vert</span></button>
+    <button type="button" class="icon-btn drive-menu-btn" data-drive-menu="${esc(d.path)}" data-drive-name="${esc(d.name)}" data-drive-serial="${esc(d.serial || "")}" data-drive-power="${esc(d.power_state || "")}" aria-label="Acciones de ${esc(d.name)}" title="Más"><span class="material-symbols-rounded">more_vert</span></button>
+  </article>`;
+}
+
+function offlineDriveCardHtml(drive) {
+  const used = (drive.total_bytes || 0) - (drive.free_bytes || 0);
+  const seen = drive.last_seen ? formatModified(drive.last_seen) : "—";
+  return `<article class="card drive-card drive-card-offline">
+    <button class="drive-open" data-offline-drive="${esc(drive.serial)}" type="button">
+      <div class="drive-offline-head">
+        <strong>${esc(drive.last_label || drive.last_mount_name || "Disco")}</strong>
+        <span class="offline-pill">Desconectado</span>
+      </div>
+      <div class="muted">${esc(drive.model || "Modelo desconocido")} · S/N ${esc(drive.serial)}</div>
+      <div class="drive-space-row">
+        <span class="muted">${fmtBytes(drive.free_bytes)} libres de ${fmtBytes(drive.total_bytes)}</span>
+        <span class="muted">${drive.file_count || 0} archivos</span>
+      </div>
+      ${bar(used, drive.total_bytes)}
+      <div class="muted">Última copia: ${esc(seen)}</div>
+    </button>
+    <button type="button" class="icon-btn drive-menu-btn" data-offline-menu="${esc(drive.serial)}" aria-label="Acciones de ${esc(drive.last_label || drive.serial)}" title="Más"><span class="material-symbols-rounded">more_vert</span></button>
   </article>`;
 }
 
@@ -1078,31 +1177,47 @@ function renderNas() {
   const nas = state.nas || { drives: [], entries: [], path: "" };
   const atRoot = !(nas.path || "");
   if (atRoot) {
-    root.innerHTML = `<div class="grid-2" id="nas-drives"></div>`;
+    const offline = ((state.catalog && state.catalog.drives) || []).filter((drive) => !drive.online);
+    root.innerHTML = `<div class="grid-2" id="nas-drives"></div><section id="nas-offline" class="offline-drives hidden"><h2>Discos desconectados</h2><div class="grid-2" id="nas-offline-drives"></div></section>`;
     $("nas-drives").innerHTML = (nas.drives || []).map(driveCardHtml).join("") || `<div class="muted">No hay discos en la raíz del NAS.</div>`;
+    if (offline.length) {
+      $("nas-offline").classList.remove("hidden");
+      $("nas-offline-drives").innerHTML = offline.map(offlineDriveCardHtml).join("");
+    }
     document.querySelectorAll("[data-drive]").forEach((btn) => {
       btn.onclick = () => openNas(btn.dataset.drive);
+    });
+    document.querySelectorAll("[data-offline-drive]").forEach((btn) => {
+      btn.onclick = () => openNas(`offline/${btn.dataset.offlineDrive}`);
     });
     document.querySelectorAll("[data-drive-menu]").forEach((btn) => {
       btn.onclick = (ev) => {
         ev.stopPropagation();
-        openDriveMenu(btn.dataset.driveMenu, btn.dataset.driveName);
+        openDriveMenu(btn.dataset.driveMenu, btn.dataset.driveName, btn.dataset.driveSerial, btn.dataset.drivePower);
+      };
+    });
+    document.querySelectorAll("[data-offline-menu]").forEach((btn) => {
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        openOfflineDriveMenu(btn.dataset.offlineMenu);
       };
     });
     renderRailDrives();
     return;
   }
+  const offline = nasIsOffline();
   root.innerHTML = `
     <div class="files-head">
       <div class="crumbs" id="nas-crumbs"></div>
     </div>
+    ${offline ? `<div class="offline-banner" id="offline-banner">Disco desconectado (S/N ${esc((offlineNasParts(state.nasPath) || {}).serial || "")}) — Modo solo lectura · Conéctalo para reproducir o editar</div>` : ""}
     <div class="files-iconbar" role="toolbar" aria-label="Archivos">
       <button type="button" class="icon-btn" id="nas-back" aria-label="Atrás" title="Atrás"><span class="material-symbols-rounded">arrow_back</span></button>
       <button type="button" class="icon-btn" id="nas-forward" aria-label="Adelante" title="Adelante"><span class="material-symbols-rounded">arrow_forward</span></button>
       <button type="button" class="icon-btn" id="nas-up" aria-label="Subir un nivel" title="Subir"><span class="material-symbols-rounded">arrow_upward</span></button>
-      <label class="icon-btn" title="Subir" aria-label="Subir"><span class="material-symbols-rounded">upload</span><input id="nas-upload" class="file-input-clip" type="file" multiple></label>
+      ${offline ? "" : `<label class="icon-btn" title="Subir" aria-label="Subir"><span class="material-symbols-rounded">upload</span><input id="nas-upload" class="file-input-clip" type="file" multiple></label>
       <button type="button" class="icon-btn" id="nas-mkdir" aria-label="Nueva carpeta" title="Nueva carpeta"><span class="material-symbols-rounded">create_new_folder</span></button>
-      <button type="button" class="icon-btn" id="nas-select-mode" aria-label="Seleccionar" title="Seleccionar"><span class="material-symbols-rounded">checklist</span></button>
+      <button type="button" class="icon-btn" id="nas-select-mode" aria-label="Seleccionar" title="Seleccionar"><span class="material-symbols-rounded">checklist</span></button>`}
       <button type="button" class="icon-btn" id="nas-view" aria-label="Cambiar vista" title="Lista o cuadrícula"><span class="material-symbols-rounded">${state.nasView === "grid" ? "view_list" : "grid_view"}</span></button>
       <button type="button" class="icon-btn" id="nas-search-toggle" aria-label="Buscar" title="Buscar"><span class="material-symbols-rounded">search</span></button>
     </div>
@@ -1116,12 +1231,22 @@ function renderNas() {
   bindNasHistoryButton($("nas-back"), -1);
   bindNasHistoryButton($("nas-forward"), 1);
   $("nas-up").onclick = () => {
+    const offline = offlineNasParts(state.nasPath);
+    if (offline) {
+      if (!offline.rel) openNas("");
+      else {
+        const parts = offline.rel.split("/").filter(Boolean);
+        parts.pop();
+        openNas(parts.length ? `offline/${offline.serial}/${parts.join("/")}` : `offline/${offline.serial}`);
+      }
+      return;
+    }
     const parts = (state.nasPath || "").split("/").filter(Boolean);
     parts.pop();
     openNas(parts.join("/"));
   };
-  $("nas-mkdir").onclick = () => openMkdirScreen();
-  $("nas-select-mode").onclick = () => {
+  if ($("nas-mkdir")) $("nas-mkdir").onclick = () => openMkdirScreen();
+  if ($("nas-select-mode")) $("nas-select-mode").onclick = () => {
     state.nasSelecting = true;
     renderNasList();
   };
@@ -1134,7 +1259,7 @@ function renderNas() {
     $("nas-search").classList.toggle("hidden");
     if (!$("nas-search").classList.contains("hidden")) $("nas-search").focus();
   };
-  $("nas-upload").onchange = async (ev) => {
+  if ($("nas-upload")) $("nas-upload").onchange = async (ev) => {
     const files = [...ev.target.files];
     ev.target.value = "";
     if (!files.length) return;
@@ -1149,8 +1274,23 @@ function renderNas() {
     await refreshNas();
     renderNasList();
   };
-  $("nas-search").oninput = () => {
+  $("nas-search").oninput = async () => {
     state.nasQuery = $("nas-search").value;
+    const offline = offlineNasParts(state.nasPath);
+    if (offline && state.nasQuery.trim()) {
+      try {
+        const data = await api(`/api/v1/nas/catalog/${encodeURIComponent(offline.serial)}/search?q=${encodeURIComponent(state.nasQuery.trim())}`);
+        if (!state.nas) return;
+        state.nas.entries = (data.entries || []).map((entry) => ({
+          ...entry,
+          path: `offline/${offline.serial}/${entry.path}`,
+        }));
+      } catch (err) {
+        toast(err.message);
+      }
+    } else if (offline) {
+      try { await refreshNas(); } catch (_) {}
+    }
     renderNasList();
   };
   renderNasList();
@@ -1160,6 +1300,20 @@ function renderNas() {
 
 function renderCrumbs(nas) {
   const crumbs = $("nas-crumbs");
+  const offline = offlineNasParts(nas.path || state.nasPath);
+  if (offline) {
+    const parts = (offline.rel || "").split("/").filter(Boolean);
+    const items = [
+      { path: "", label: "Archivos" },
+      { path: `offline/${offline.serial}`, label: (state.nas && state.nas.label) || "Disco" },
+    ].concat(parts.map((part, i) => ({
+      path: `offline/${offline.serial}/${parts.slice(0, i + 1).join("/")}`,
+      label: part,
+    })));
+    crumbs.innerHTML = items.map((item, i) => `${i ? "<span>›</span>" : ""}<button type="button" data-nas="${esc(item.path)}">${esc(item.label)}</button>`).join("");
+    crumbs.querySelectorAll("[data-nas]").forEach((btn) => btn.onclick = () => openNas(btn.dataset.nas));
+    return;
+  }
   const parts = (nas.path || "").split("/").filter(Boolean);
   const items = [{ path: "", label: "Archivos" }].concat(parts.map((part, i) => ({
     path: parts.slice(0, i + 1).join("/"),
@@ -1245,8 +1399,9 @@ function renderNasList() {
 
 function fileRowHtml(e) {
   const selected = state.nasSelected.has(e.path);
+  const offline = nasIsOffline();
   return `<div class="file-row ${selected ? "selected" : ""} ${isCutPath(e.path) ? "cut" : ""}" data-path="${esc(e.path)}" tabindex="0">
-    <button type="button" class="file-icon" data-icon="${esc(e.path)}" aria-label="Seleccionar ${esc(e.name)}"><span class="material-symbols-rounded">${fileIconName(e)}</span></button>
+    <button type="button" class="file-icon" data-icon="${esc(e.path)}" aria-label="${offline ? esc(e.name) : `Seleccionar ${esc(e.name)}`}"><span class="material-symbols-rounded">${fileIconName(e)}</span></button>
     <button type="button" class="linkish" data-open="${esc(e.path)}" data-dir="${e.is_dir ? 1 : 0}" data-name="${esc(e.name)}">
       <strong class="file-name">${esc(e.name)}</strong>
       <div class="muted mobile-meta">${e.is_dir ? "Carpeta" : fmtBytes(e.size)}</div>
@@ -1254,16 +1409,17 @@ function fileRowHtml(e) {
     <span class="col-size muted">${e.is_dir ? "—" : fmtBytes(e.size)}</span>
     <span class="col-mod muted">${formatModified(e.modified)}</span>
     <span class="col-type muted">${esc(fileKindLabel(e))}</span>
-    <button type="button" class="icon-btn" data-more="${esc(e.path)}" data-name="${esc(e.name)}" aria-label="Acciones"><span class="material-symbols-rounded">more_vert</span></button>
+    ${offline ? "<span></span>" : `<button type="button" class="icon-btn" data-more="${esc(e.path)}" data-name="${esc(e.name)}" aria-label="Acciones"><span class="material-symbols-rounded">more_vert</span></button>`}
   </div>`;
 }
 
 function fileCardHtml(e) {
   const selected = state.nasSelected.has(e.path);
-  const thumb = mediaKind(e.name) === "image" ? `<img alt="" src="${mediaUrl(e.path, false)}" style="width:100%;height:84px;object-fit:cover;border-radius:8px">` : `<span class="file-icon"><span class="material-symbols-rounded">${fileIconName(e)}</span></span>`;
+  const offline = nasIsOffline();
+  const thumb = !offline && mediaKind(e.name) === "image" ? `<img alt="" src="${mediaUrl(e.path, false)}" style="width:100%;height:84px;object-fit:cover;border-radius:8px">` : `<span class="file-icon"><span class="material-symbols-rounded">${fileIconName(e)}</span></span>`;
   return `<div class="file-card ${selected ? "selected" : ""} ${isCutPath(e.path) ? "cut" : ""}" data-path="${esc(e.path)}" tabindex="0">
     <button type="button" class="linkish" data-open="${esc(e.path)}" data-dir="${e.is_dir ? 1 : 0}" data-name="${esc(e.name)}">${thumb}<strong class="file-name">${esc(e.name)}</strong></button>
-    <button type="button" class="icon-btn" data-more="${esc(e.path)}" data-name="${esc(e.name)}" aria-label="Acciones"><span class="material-symbols-rounded">more_vert</span></button>
+    ${offline ? "" : `<button type="button" class="icon-btn" data-more="${esc(e.path)}" data-name="${esc(e.name)}" aria-label="Acciones"><span class="material-symbols-rounded">more_vert</span></button>`}
   </div>`;
 }
 
@@ -1275,6 +1431,7 @@ function bindNasList(list) {
         return;
       }
       if (btn.dataset.dir === "1") openNas(btn.dataset.open);
+      else if (nasIsOffline()) toast("Conéctalo para reproducir o editar");
       else if (mediaKind(btn.dataset.name)) {
         if (mediaKind(btn.dataset.name) === "video") requestAppFullscreen();
         playMedia(btn.dataset.open, btn.dataset.name);
@@ -1296,6 +1453,7 @@ function bindNasList(list) {
   list.querySelectorAll(".file-row, .file-card").forEach((row) => {
     let timer = null;
     row.addEventListener("pointerdown", () => {
+      if (nasIsOffline()) return;
       timer = setTimeout(() => {
         state.nasSelecting = true;
         toggleNasSelect(row.dataset.path, false);
@@ -1308,6 +1466,7 @@ function bindNasList(list) {
     });
     row.addEventListener("contextmenu", (ev) => {
       ev.preventDefault();
+      if (nasIsOffline()) return;
       state.nasSelecting = true;
       if (!state.nasSelected.has(row.dataset.path)) toggleNasSelect(row.dataset.path, false);
       openItemActions(row.dataset.path, (row.querySelector("[data-name]") || {}).dataset?.name || "");
@@ -1427,10 +1586,17 @@ async function playMedia(path, name) {
   state.playerName = name;
   state.playerTracks = null;
   state.playerStarted = false;
+  state.userPaused = false;
+  state.playerFinished = false;
+  state.playerRetryCount = 0;
+  cancelPlayerRetry();
+  stopPlayerWatchdog();
   state.playerStart = 0;
   state.playerCues = [];
   state.playerSubPrefetch = null;
   state.playerStarting = false;
+  state.preparingSubtitles = false;
+  state.playerHlsPlaybackStarted = false;
   state.playerBackAt = 0;
   stopSubtitleTick();
   showSubtitleWait(false);
@@ -1646,19 +1812,80 @@ function renderFicha(targetId) {
   root.innerHTML = fichaRows().map(([label, value]) => `<div><span>${esc(label)}</span><strong>${esc(value)}</strong></div>`).join("");
 }
 
+function preplayFichaWide() {
+  return window.matchMedia("(min-width: 900px)").matches;
+}
+
+function fichaLine(label, value) {
+  if (!value) return "";
+  return `<div class="ficha-line"><span>${esc(label)}</span><strong>${esc(value)}</strong></div>`;
+}
+
+function fichaSection(title, rows) {
+  const body = rows.filter(Boolean).join("") || `<div class="ficha-line"><span></span><strong>—</strong></div>`;
+  return `<section class="ficha-block"><h3>${esc(title)}</h3>${body}</section>`;
+}
+
+function renderPreplayFicha() {
+  const root = $("player-ficha");
+  if (!root) return;
+  const tracks = state.playerTracks || {};
+  const video = tracks.video || {};
+  const audio = selectedAudioTrack();
+  const sub = selectedSubtitleMeta();
+  const duration = tracks.duration_secs || video.duration || 0;
+  const codec = [codecDisplay(video.codec), video.profile, video.bit_depth ? `${video.bit_depth}-bit` : ""].filter(Boolean).join(" ");
+  const color = [video.hdr, video.pix_fmt, video.color_primaries, video.color_transfer].filter(Boolean).join(" · ");
+  root.innerHTML = [
+    fichaSection("Video", [
+      fichaLine("Resolución", video.resolution_label || (video.width && video.height ? `${video.width}×${video.height}` : "")),
+      fichaLine("Códec", codec),
+      fichaLine("HDR / color", color),
+      fichaLine("FPS", video.fps ? `${formatFps(video.fps)} fps` : ""),
+      fichaLine("Bitrate", video.bitrate_bps ? formatBitrate(video.bitrate_bps) : ""),
+    ]),
+    fichaSection("Audio", audio ? [
+      fichaLine("Códec", audioCodecDisplay(audio)),
+      fichaLine("Canales", audio.channel_layout || ""),
+      fichaLine("Frecuencia", formatSampleRate(audio.sample_rate)),
+      fichaLine("Bitrate", formatBitrate(audio.bitrate_bps)),
+      fichaLine("Idioma", [audio.language, audio.title].filter(Boolean).join(" · ")),
+    ] : [fichaLine("Audio", "Sin audio")]),
+    fichaSection("Subtítulos", sub ? [
+      fichaLine("Formato", sub.format || codecDisplay(sub.codec)),
+      fichaLine("Idioma", [sub.language, sub.title].filter(Boolean).join(" · ")),
+    ] : [fichaLine("Subtítulos", "Ninguno")]),
+    fichaSection("Archivo", [
+      fichaLine("Contenedor", tracks.container || ""),
+      fichaLine("Tamaño", tracks.file_size_bytes ? fmtBytes(tracks.file_size_bytes) : ""),
+      fichaLine("Duración", duration ? formatPlayerTime(duration) : ""),
+      fichaLine("Modo", playbackModeLabel()),
+    ]),
+  ].join("");
+}
+
+function syncPreplayFicha() {
+  const preToggle = $("player-ficha-toggle");
+  const preFicha = $("player-ficha");
+  if (!preToggle || !preFicha) return;
+  const wide = preplayFichaWide();
+  if (wide) {
+    preFicha.classList.remove("hidden");
+    preToggle.setAttribute("aria-expanded", "true");
+    return;
+  }
+  preToggle.setAttribute("aria-expanded", state.fichaOpen ? "true" : "false");
+  preFicha.classList.toggle("hidden", !state.fichaOpen);
+}
+
 function renderMediaMeta() {
   const pills = $("player-meta-pills");
   if (pills) {
     pills.innerHTML = mediaMetaPills().map((text) => `<span class="meta-pill">${esc(text)}</span>`).join("");
   }
-  renderFicha("player-ficha");
+  renderPreplayFicha();
   renderFicha("player-panel-ficha");
-  const preToggle = $("player-ficha-toggle");
-  const preFicha = $("player-ficha");
-  if (preToggle && preFicha) {
-    preToggle.setAttribute("aria-expanded", state.fichaOpen ? "true" : "false");
-    preFicha.classList.toggle("hidden", !state.fichaOpen);
-  }
+  syncPreplayFicha();
   const panelToggle = $("player-panel-ficha-toggle");
   const panelFicha = $("player-panel-ficha");
   if (panelToggle && panelFicha) {
@@ -1919,6 +2146,9 @@ function seekPlayer(seconds) {
   state.playerStart = target;
   updatePlayerClock(target);
   if (state.playerStarted) {
+    cancelPlayerRetry();
+    state.userPaused = false;
+    state.playerFinished = false;
     loadPlayerStream(target);
     showPlayerHud();
   }
@@ -1945,8 +2175,17 @@ function togglePlayerPlayback() {
     startPlaybackWhenReady(selectedPlayerStart());
     return;
   }
-  if (video.paused) video.play().catch(() => {});
-  else video.pause();
+  if (video.paused || state.userPaused) {
+    state.userPaused = false;
+    state.playerFinished = false;
+    cancelPlayerRetry();
+    video.play().catch(() => {});
+  } else {
+    state.userPaused = true;
+    cancelPlayerRetry();
+    setPlayerBuffering(false);
+    video.pause();
+  }
   syncPlayerToggle();
 }
 
@@ -1990,17 +2229,28 @@ function requestAppFullscreen() {
     if ($("player-stage")) $("player-stage").classList.add("player-stage-fs");
   };
   try {
-    if (document.fullscreenElement === target || document.webkitFullscreenElement === target) return;
+    if (document.fullscreenElement === target || document.webkitFullscreenElement === target) {
+      syncPlayerEscapeLock();
+      return;
+    }
     if (target.requestFullscreen) {
       const pending = target.requestFullscreen();
-      if (pending && typeof pending.catch === "function") pending.catch(() => fallback());
+      if (pending && typeof pending.catch === "function") {
+        pending.then(() => syncPlayerEscapeLock()).catch(() => {
+          fallback();
+          syncPlayerEscapeLock();
+        });
+      }
     } else if (target.webkitRequestFullscreen) {
       target.webkitRequestFullscreen();
+      syncPlayerEscapeLock();
     } else {
       fallback();
+      syncPlayerEscapeLock();
     }
   } catch (_) {
     fallback();
+    syncPlayerEscapeLock();
   }
 }
 
@@ -2046,6 +2296,7 @@ async function enterPlayerFullscreen() {
     await screen.orientation?.lock?.("landscape");
   } catch (_) {}
   syncPlayerFullscreenButton();
+  syncPlayerEscapeLock();
 }
 
 async function exitPlayerFullscreen() {
@@ -2060,6 +2311,7 @@ async function exitPlayerFullscreen() {
     screen.orientation?.unlock?.();
   } catch (_) {}
   syncPlayerFullscreenButton();
+  syncPlayerEscapeLock();
 }
 
 function togglePlayerFullscreen() {
@@ -2078,6 +2330,35 @@ function isIphoneOrIpad() {
   if (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1) return true;
   if (navigator.userAgentData && navigator.userAgentData.platform === "iOS") return true;
   return false;
+}
+
+function playerUsesHls() {
+  return isIphoneOrIpad() || !!state.hlsSession;
+}
+
+function hlsStartupPending(video) {
+  if (!playerUsesHls() || !video || state.playerHlsPlaybackStarted) return false;
+  return !(video.currentTime > 0) || video.readyState < 2;
+}
+
+function noteHlsPlaybackStarted(video) {
+  if (!playerUsesHls() || !video) return;
+  if (video.currentTime > 0 && video.readyState >= 2) state.playerHlsPlaybackStarted = true;
+}
+
+function beginSubtitlePrep() {
+  state.preparingSubtitles = true;
+  cancelPlayerRetry();
+  if (state.playerStarted) setPlayerBuffering(true, "Preparando subtítulos…");
+}
+
+function endSubtitlePrep() {
+  if (!state.preparingSubtitles) return;
+  state.preparingSubtitles = false;
+  const video = $("player-video");
+  if (video && state.playerStarted && !video.paused && video.currentTime > 0 && !state.playerStreamLoading) {
+    setPlayerBuffering(false);
+  }
 }
 
 async function stopHlsSession() {
@@ -2124,10 +2405,29 @@ function loadPlayerStream(start) {
   const video = $("player-video");
   const volume = video.volume;
   const muted = video.muted;
+  const gen = (state.playerLoadGen || 0) + 1;
+  state.playerLoadGen = gen;
+  state.playerStreamLoading = true;
+  state.playerLoadStartedAt = Date.now();
+  state.playerHlsPlaybackStarted = false;
+  if (!state.playerRecovering) {
+    state.userPaused = false;
+    state.playerFinished = false;
+  }
+  if (state.playerReadyHandler) {
+    video.removeEventListener("loadedmetadata", state.playerReadyHandler);
+    state.playerReadyHandler = null;
+  }
   video.pause();
   video.removeAttribute("src");
   video.load();
   showPlayerStage();
+  if ($("player-audio") && $("player-stage-audio") && $("player-audio").value) {
+    $("player-stage-audio").value = $("player-audio").value;
+  }
+  if ($("player-subs") && $("player-stage-subs")) {
+    $("player-stage-subs").value = $("player-subs").value;
+  }
   const audio = Number(($("player-stage-audio").value || $("player-audio").value || 0));
   const mode = $("player-stage-mode").value || $("player-mode").value || "remux";
   const resumeAt = start > 0.4 ? start : 0;
@@ -2143,15 +2443,27 @@ function loadPlayerStream(start) {
   video.load();
   applySubtitle();
   const ready = () => {
+    if (state.playerLoadGen !== gen) return;
     video.removeEventListener("loadedmetadata", ready);
+    state.playerReadyHandler = null;
     applySubtitle();
     updatePlayerClock(resumeAt);
     startPlayerTick();
-    video.play().catch(() => {});
+    state.playerStreamLoading = false;
+    state.playerRecovering = false;
+    if (!state.userPaused) video.play().catch(() => {});
     syncPlayerToggle();
     syncPlayerVolumeUi();
+    notePlayerProgress();
+    noteHlsPlaybackStarted(video);
+    startPlayerWatchdog();
   };
+  state.playerReadyHandler = ready;
   video.addEventListener("loadedmetadata", ready);
+  video.addEventListener("canplay", () => {
+    if (state.playerLoadGen !== gen || state.userPaused) return;
+    video.play().catch(() => {});
+  }, { once: true });
 }
 
 async function loadIosPlayerStream(video, audio, mode, resumeAt) {
@@ -2170,13 +2482,20 @@ async function loadIosPlayerStream(video, audio, mode, resumeAt) {
       applySubtitle();
       updatePlayerClock(resumeAt);
       startPlayerTick();
-      video.play().catch(() => {});
+      state.playerStreamLoading = false;
+      state.playerRecovering = false;
+      if (!state.userPaused) video.play().catch(() => {});
       syncPlayerToggle();
       syncPlayerVolumeUi();
+      noteHlsPlaybackStarted(video);
+      startPlayerWatchdog();
     };
     video.addEventListener("loadedmetadata", ready);
   } catch (err) {
     toast(err.message);
+    state.playerStreamLoading = false;
+    state.playerRecovering = false;
+    if (!state.userPaused && state.playerStarted) schedulePlayerReconnect("ios");
   }
 }
 
@@ -2378,13 +2697,17 @@ async function ensureSubtitlesReady() {
   const pending = prewarmSelectedSubtitle();
   if (!pending) return;
   const ready = state.playerSubPrefetch && state.playerSubPrefetch.ready;
-  if (!ready) showSubtitleWait(true);
+  if (!ready) {
+    showSubtitleWait(true);
+    beginSubtitlePrep();
+  }
   try {
     await pending;
   } catch (_) {
     // Playback continues even if subtitle extraction fails.
   } finally {
     showSubtitleWait(false);
+    endSubtitlePrep();
   }
 }
 
@@ -2399,6 +2722,8 @@ async function startPlaybackWhenReady(start) {
   try {
     await ensureSubtitlesReady();
     if (state.playerPath !== path || !$("player") || $("player").classList.contains("hidden")) return;
+    state.userPaused = false;
+    state.playerFinished = false;
     loadPlayerStream(start);
   } finally {
     if (waitScreen) showSubtitleLoadScreen(false);
@@ -2436,12 +2761,15 @@ async function applySubtitle() {
   const track = selectedSubtitleTrack();
   if (!track) {
     stopSubtitleTick();
+    endSubtitlePrep();
     return;
   }
+  const key = subtitlePrefetchKey(track);
+  const cached = state.playerSubPrefetch && state.playerSubPrefetch.key === key && state.playerSubPrefetch.ready;
+  if (!cached) beginSubtitlePrep();
   try {
-    const key = subtitlePrefetchKey(track);
     let vtt = "";
-    if (state.playerSubPrefetch && state.playerSubPrefetch.key === key && state.playerSubPrefetch.ready) {
+    if (cached) {
       vtt = state.playerSubPrefetch.vtt;
     } else {
       const pending = prewarmSelectedSubtitle();
@@ -2454,6 +2782,8 @@ async function applySubtitle() {
   } catch (err) {
     if (state.playerSubGen !== gen) return;
     toast(err.message);
+  } finally {
+    if (state.playerSubGen === gen) endSubtitlePrep();
   }
 }
 
@@ -2530,7 +2860,13 @@ function togglePlayerTracksPanel() {
   const panel = $("player-tracks-panel");
   const open = panel.classList.contains("hidden");
   panel.classList.toggle("hidden", !open);
-  if (open) closePlayerStylePanel();
+  if (open) {
+    closePlayerStylePanel();
+    state.playerPanelReturn = "player-tracks-btn";
+    pushPlayerPanelHistory();
+  } else {
+    clearPlayerPanelHistory();
+  }
   syncPlayerPanelOpen();
   showPlayerHud(true);
 }
@@ -2539,6 +2875,7 @@ function closePlayerTracksPanel() {
   $("player-tracks-panel").classList.add("hidden");
   closePlayerStylePanel();
   syncPlayerPanelOpen();
+  if (!playerPanelOpen()) clearPlayerPanelHistory();
 }
 
 function setPlayerVolume() {
@@ -2589,23 +2926,53 @@ function bindPlayerStageEvents() {
   const stage = $("player-stage");
   const video = $("player-video");
   hardenPlayerVideo();
-  video.addEventListener("play", syncPlayerToggle);
+  video.addEventListener("play", () => {
+    syncPlayerToggle();
+    if (!state.userPaused) startPlayerWatchdog();
+  });
   video.addEventListener("pause", () => {
     syncPlayerToggle();
-    setPlayerBuffering(false);
+    if (state.userPaused || state.playerStreamLoading || state.playerFinished) {
+      if (state.userPaused) setPlayerBuffering(false);
+      return;
+    }
+    if (state.playerStarted) {
+      setPlayerBuffering(true, "Cargando…");
+      resumePlayerIfBuffered();
+    }
   });
   video.addEventListener("timeupdate", () => {
     if (!state.playerSeeking) updatePlayerClock(playerRealTime());
     renderPlayerSubs();
-    if (!video.paused && video.readyState >= 2) setPlayerBuffering(false);
+    if (!video.paused) notePlayerProgress();
   });
   ["waiting", "stalled", "seeking", "loadstart"].forEach((name) => {
     video.addEventListener(name, () => {
-      if (state.playerStarted && !video.paused) setPlayerBuffering(true);
+      if (state.playerStarted && !state.userPaused && !state.playerFinished) {
+        setPlayerBuffering(true, bufferingStatusLabel());
+      }
     });
   });
-  ["playing", "canplay", "seeked", "ended"].forEach((name) => {
-    video.addEventListener(name, () => setPlayerBuffering(false));
+  ["playing", "canplay", "canplaythrough", "seeked", "progress"].forEach((name) => {
+    video.addEventListener(name, () => {
+      if (name === "playing" || name === "seeked") notePlayerProgress();
+      resumePlayerIfBuffered();
+    });
+  });
+  video.addEventListener("ended", () => {
+    if (playerReachedRealEnd()) {
+      state.playerFinished = true;
+      setPlayerBuffering(false);
+      stopPlayerWatchdog();
+      return;
+    }
+    if (!state.userPaused) schedulePlayerReconnect("ended");
+  });
+  video.addEventListener("error", () => {
+    if (state.userPaused || !state.playerStarted || state.playerFinished) return;
+    state.playerStreamLoading = false;
+    state.playerRecovering = false;
+    schedulePlayerReconnect("error");
   });
   video.addEventListener("webkitbeginfullscreen", () => {
     if (isIphoneOrIpad()) attachIosNativeSubtitleFallback();
@@ -2762,9 +3129,10 @@ function onPreplayKeydown(ev) {
   if (typing) return false;
   if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(ev.key)) {
     ev.preventDefault();
+    ev.stopPropagation();
     enableTvMode();
     document.documentElement.classList.add("tv-nav");
-    moveSpatialFocus({ ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down" }[ev.key], $("player-setup"));
+    movePreplayFocus({ ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down" }[ev.key]);
     return true;
   }
   const enter = ev.key === "Enter" || code === 13;
@@ -2783,16 +3151,290 @@ function onPreplayKeydown(ev) {
   return false;
 }
 
-function setPlayerBuffering(on) {
+function bufferingStatusLabel() {
+  if (state.preparingSubtitles) return "Preparando subtítulos…";
+  if (playerUsesHls() && hlsStartupPending($("player-video"))) return "Cargando…";
+  return state.playerRecovering ? "Reconectando…" : "Cargando…";
+}
+
+function setPlayerBuffering(on, label) {
   state.playerBuffering = !!on;
   const overlay = $("player-buffer");
   if (overlay) overlay.classList.toggle("hidden", !on);
+  const text = $("player-buffer-label");
+  const shown = on && state.preparingSubtitles ? "Preparando subtítulos…" : label;
+  if (text && shown) text.textContent = shown;
 }
 
-function playerPanelOpen() {
-  const tracks = $("player-tracks-panel");
-  const style = $("player-style-panel");
-  return (tracks && !tracks.classList.contains("hidden")) || (style && !style.classList.contains("hidden"));
+function playerBufferedEnd(video) {
+  if (!video || !video.buffered || !video.buffered.length) return 0;
+  try {
+    return video.buffered.end(video.buffered.length - 1);
+  } catch (_) {
+    return 0;
+  }
+}
+
+function playerKnownDuration() {
+  const probed = playerDuration();
+  if (probed > 0) return probed;
+  const video = $("player-video");
+  const media = video && Number.isFinite(video.duration) ? video.duration : 0;
+  return media > 0 ? (state.playerStart || 0) + media : 0;
+}
+
+function playerReachedRealEnd() {
+  const duration = playerKnownDuration();
+  if (!(duration > 0)) return false;
+  return playerRealTime() >= duration - 3;
+}
+
+function notePlayerProgress() {
+  const video = $("player-video");
+  const now = video ? video.currentTime : 0;
+  if (now > (state.playerLastTime || 0) + 0.05) {
+    if (!state.playerSmoothSince) state.playerSmoothSince = Date.now();
+    if (Date.now() - state.playerSmoothSince >= 3000) state.playerRetryCount = 0;
+    noteHlsPlaybackStarted(video);
+    if (!state.userPaused && !state.preparingSubtitles) setPlayerBuffering(false);
+  } else if (now + 0.01 < (state.playerLastTime || 0)) {
+    state.playerSmoothSince = Date.now();
+  }
+  state.playerLastTime = now;
+  state.playerLastProgressAt = Date.now();
+  state.playerLastBufferedEnd = playerBufferedEnd(video);
+}
+
+function resumePlayerIfBuffered() {
+  const video = $("player-video");
+  if (!video || !state.playerStarted || state.userPaused || state.playerFinished || state.playerStreamLoading) return;
+  if (playerBufferedEnd(video) > video.currentTime + 0.3) {
+    video.play().catch(() => {});
+  }
+}
+
+function bindPlayerMediaSession() {
+  if (!navigator.mediaSession || typeof navigator.mediaSession.setActionHandler !== "function") return;
+  try {
+    navigator.mediaSession.setActionHandler("play", () => {
+      const video = $("player-video");
+      if (!video || !state.playerStarted) return;
+      state.userPaused = false;
+      state.playerFinished = false;
+      cancelPlayerRetry();
+      video.play().catch(() => {});
+    });
+    navigator.mediaSession.setActionHandler("pause", () => {
+      const video = $("player-video");
+      if (!video || !state.playerStarted) return;
+      state.userPaused = true;
+      cancelPlayerRetry();
+      setPlayerBuffering(false);
+      video.pause();
+    });
+  } catch (_) {}
+}
+
+function cancelPlayerRetry() {
+  clearTimeout(state.playerRetryTimer);
+  state.playerRetryTimer = null;
+  state.playerRecovering = false;
+}
+
+function startPlayerWatchdog() {
+  if (state.playerWatchdog) return;
+  state.playerLastProgressAt = Date.now();
+  state.playerWatchdog = setInterval(playerWatchdogTick, 1000);
+}
+
+function stopPlayerWatchdog() {
+  if (state.playerWatchdog) {
+    clearInterval(state.playerWatchdog);
+    state.playerWatchdog = null;
+  }
+  cancelPlayerRetry();
+}
+
+function playerWatchdogTick() {
+  const video = $("player-video");
+  if (!video || !state.playerStarted || state.userPaused || state.playerFinished) return;
+  if ($("player") && $("player").classList.contains("hidden")) return;
+  noteHlsPlaybackStarted(video);
+  if (state.preparingSubtitles) {
+    setPlayerBuffering(true, "Preparando subtítulos…");
+    state.playerLastProgressAt = Date.now();
+    return;
+  }
+  if (state.playerStreamLoading) {
+    setPlayerBuffering(true, bufferingStatusLabel());
+    const waited = Date.now() - (state.playerLoadStartedAt || Date.now());
+    if (playerUsesHls()) {
+      if (video.networkState === HTMLMediaElement.NETWORK_LOADING || waited < 35000) return;
+      state.playerStreamLoading = false;
+      schedulePlayerReconnect("hls-startup");
+      return;
+    }
+    // El disco USB puede tardar en entregar el primer fragmento. El backend
+    // espera hasta 90 s; el reproductor no debe cortar esa espera.
+    if (waited > 95000) {
+      state.playerStreamLoading = false;
+      state.playerRecovering = false;
+      schedulePlayerReconnect("load-timeout");
+    }
+    return;
+  }
+  if (playerUsesHls() && hlsStartupPending(video)) {
+    setPlayerBuffering(true, "Cargando…");
+    const waited = Date.now() - (state.playerLoadStartedAt || Date.now());
+    if (video.networkState === HTMLMediaElement.NETWORK_LOADING || waited < 35000) return;
+    schedulePlayerReconnect("hls-startup");
+    return;
+  }
+  if (state.playerRecovering) {
+    setPlayerBuffering(true, "Reconectando…");
+    return;
+  }
+  const advanced = video.currentTime > (state.playerLastTime || 0) + 0.05;
+  if (advanced && !video.paused) {
+    notePlayerProgress();
+    return;
+  }
+  const frozenFor = Date.now() - (state.playerLastProgressAt || Date.now());
+  const buffered = playerBufferedEnd(video);
+  const bufferAdvanced = buffered > (state.playerLastBufferedEnd || 0) + 0.05;
+  if (bufferAdvanced) state.playerLastBufferedEnd = buffered;
+  if (frozenFor >= 2000) setPlayerBuffering(true, "Cargando…");
+  if (frozenFor >= 2000 && buffered > video.currentTime + 0.3) {
+    video.play().catch(() => {});
+  }
+  if (video.paused && !state.userPaused) {
+    const before = video.currentTime;
+    video.play().then(() => {
+      if (!state.userPaused && video.paused) schedulePlayerReconnect("pause");
+      else if (!state.userPaused && video.currentTime <= before + 0.01 && frozenFor >= 2000) resumePlayerIfBuffered();
+    }).catch(() => schedulePlayerReconnect("pause"));
+  }
+  if (frozenFor >= 6500 && !bufferAdvanced) schedulePlayerReconnect("freeze");
+}
+
+function schedulePlayerReconnect(reason) {
+  if (state.preparingSubtitles) return;
+  if (state.userPaused || state.playerFinished || !state.playerStarted) return;
+  const video = $("player-video");
+  if (playerUsesHls() && video && reason !== "error" && hlsStartupPending(video)) {
+    if (video.networkState === HTMLMediaElement.NETWORK_LOADING) return;
+    if (Date.now() - (state.playerLoadStartedAt || Date.now()) < 35000) return;
+  }
+  if (state.playerRetryTimer || state.playerRecovering) return;
+  if (state.playerRetryCount >= 8) {
+    setPlayerBuffering(true, "Cargando…");
+    return;
+  }
+  const delays = [1000, 2000, 4000, 6000, 6000, 8000, 8000, 8000];
+  const delay = delays[Math.min(state.playerRetryCount, delays.length - 1)];
+  state.playerRecovering = true;
+  setPlayerBuffering(true, "Reconectando…");
+  state.playerRetryTimer = setTimeout(() => {
+    state.playerRetryTimer = null;
+    if (state.userPaused || state.playerFinished || !state.playerStarted) {
+      state.playerRecovering = false;
+      return;
+    }
+    const resumeAt = Math.max(0, playerRealTime());
+    state.playerRetryCount += 1;
+    state.playerStart = resumeAt;
+    loadPlayerStream(resumeAt);
+  }, delay);
+  state.playerReconnectReason = reason;
+}
+
+function visibleFocusable(el) {
+  if (!el || el.disabled) return false;
+  const rect = el.getBoundingClientRect();
+  const style = getComputedStyle(el);
+  return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && !el.closest(".hidden");
+}
+
+function preplayRows() {
+  const rows = [];
+  const head = [$("player-close"), $("player-cast")].filter(visibleFocusable);
+  if (head.length) rows.push(head);
+  const audio = [...document.querySelectorAll("#player-preplay-audio .choice")].filter(visibleFocusable);
+  if (audio.length) rows.push(audio);
+  const subs = [...document.querySelectorAll("#player-preplay-subs .choice")].filter(visibleFocusable);
+  if (subs.length) rows.push(subs);
+  const actions = [$("player-play"), $("player-problems")].filter(visibleFocusable);
+  if (actions.length) rows.push(actions);
+  const box = $("player-problem-box");
+  if (box && !box.classList.contains("hidden")) {
+    const extra = [$("player-live-transcode"), $("player-pretranscode"), $("player-pretranscode-cancel")].filter(visibleFocusable);
+    if (extra.length) rows.push(extra);
+  }
+  if (visibleFocusable($("player-ficha-toggle"))) rows.push([$("player-ficha-toggle")]);
+  return rows;
+}
+
+function movePreplayFocus(dir) {
+  const rows = preplayRows();
+  if (!rows.length) return;
+  const active = document.activeElement;
+  let rowIndex = rows.findIndex((row) => row.includes(active));
+  let colIndex = rowIndex >= 0 ? rows[rowIndex].indexOf(active) : 0;
+  if (rowIndex < 0) {
+    const playRow = rows.findIndex((row) => row.includes($("player-play")));
+    focusHudNode(rows[playRow >= 0 ? playRow : 0][0]);
+    return;
+  }
+  if (dir === "left" || dir === "right") {
+    const next = dir === "left" ? colIndex - 1 : colIndex + 1;
+    if (rows[rowIndex][next]) focusHudNode(rows[rowIndex][next]);
+    return;
+  }
+  const targetRow = dir === "up" ? rowIndex - 1 : rowIndex + 1;
+  if (!rows[targetRow]) return;
+  const nextCol = Math.min(colIndex, rows[targetRow].length - 1);
+  focusHudNode(rows[targetRow][nextCol]);
+}
+
+function pushPlayerPanelHistory() {
+  if (!playerIsOpen()) return;
+  if (!state.historyReady) ensureHistorySentinel();
+  if (history.state && history.state.kitsuPanel) return;
+  history.pushState({
+    kitsu: true,
+    kitsuPlayer: true,
+    kitsuPanel: true,
+    player: true,
+    tab: state.tab,
+    path: state.nasPath || "",
+  }, "");
+}
+
+function clearPlayerPanelHistory() {
+  if (history.state && history.state.kitsuPanel) {
+    history.replaceState({
+      kitsu: true,
+      kitsuPlayer: true,
+      player: true,
+      tab: state.tab,
+      path: state.nasPath || "",
+    }, "");
+  }
+}
+
+function syncPlayerEscapeLock() {
+  try {
+    if (playerIsFullscreen()) navigator.keyboard?.lock?.(["Escape"]);
+    else navigator.keyboard?.unlock?.();
+  } catch (_) {}
+}
+
+function restorePlayerPanelFocus() {
+  showPlayerHud(true);
+  const id = state.playerPanelReturn || "player-toggle";
+  const btn = $(id) || $("player-toggle");
+  if (btn && visibleFocusable(btn)) focusHudNode(btn);
+  else if ($("player-toggle")) focusHudNode($("player-toggle"));
 }
 
 function hudFocusables(root) {
@@ -2811,20 +3453,29 @@ function focusHudNode(el) {
   try { el.focus(); } catch (_) {}
 }
 
+function hudBottomFocusables() {
+  const bottom = document.querySelector(".player-osc");
+  if (!bottom) return [];
+  return [...bottom.querySelectorAll("button, input")].filter((el) => {
+    const rect = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && !el.disabled && !el.closest(".hidden");
+  });
+}
+
 function movePlayerHudFocus(dir) {
   const active = document.activeElement;
   const seek = $("player-seek-bar");
   const top = document.querySelector(".player-hud-top");
-  const bottom = document.querySelector(".player-osc");
   const topButtons = hudFocusables(top);
-  const bottomButtons = hudFocusables(bottom);
+  const bottomButtons = hudBottomFocusables();
   const inTop = !!(top && active && top.contains(active));
-  const inBottom = !!(bottom && active && (bottom.contains(active) || bottomButtons.includes(active)));
+  const inBottom = !!(active && bottomButtons.includes(active));
   if (dir === "left" || dir === "right") {
-    const row = inBottom ? bottomButtons : inTop ? topButtons : [];
+    const row = inTop ? topButtons : bottomButtons;
     const index = row.indexOf(active);
     if (index < 0) {
-      focusHudNode(dir === "left" ? row[row.length - 1] : row[0]);
+      focusHudNode(row[0] || $("player-toggle"));
       return;
     }
     const next = dir === "left" ? row[index - 1] : row[index + 1];
@@ -2832,11 +3483,11 @@ function movePlayerHudFocus(dir) {
     return;
   }
   if (dir === "up") {
-    if (inBottom || active === seek) {
-      if (inBottom && seek) focusHudNode(seek);
-      else if (topButtons[0]) focusHudNode(topButtons[0]);
+    if (inBottom && seek) {
+      focusHudNode(seek);
       return;
     }
+    if (active === seek && topButtons[0]) focusHudNode(topButtons[0]);
     return;
   }
   if (dir === "down") {
@@ -2844,7 +3495,7 @@ function movePlayerHudFocus(dir) {
       focusHudNode(seek);
       return;
     }
-    if (active === seek || inTop) {
+    if (active === seek || inTop || !inBottom) {
       const fallback = bottomButtons.find((btn) => btn.id === "player-toggle") || bottomButtons[0];
       focusHudNode(fallback);
     }
@@ -2870,6 +3521,13 @@ function onPlayerKeydown(ev) {
     return true;
   }
   const tag = (ev.target && ev.target.tagName) || "";
+  const active = document.activeElement;
+  if (active && active.id === "player-volume" && (ev.key === "ArrowLeft" || ev.key === "ArrowRight" || ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
+    ev.preventDefault();
+    movePlayerHudFocus({ ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down" }[ev.key]);
+    revealPlayerHud();
+    return true;
+  }
   if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") {
     if (ev.key === "Escape") {
       ev.target.blur();
@@ -2880,6 +3538,12 @@ function onPlayerKeydown(ev) {
   const hudHidden = !playerHudVisible();
   const enter = ev.key === "Enter" || code === 13;
   const space = ev.key === " " || ev.key === "Spacebar" || code === 32;
+  if ((enter || space) && hudHidden) {
+    ev.preventDefault();
+    revealPlayerHud();
+    focusHudNode($("player-toggle"));
+    return true;
+  }
   if (enter || space || ev.key === "k" || ev.key === "K") {
     if ((enter || space) && playerHudVisible() && playerInteractiveFocus(document.activeElement)) {
       activateFocusedPlayerControl(ev);
@@ -2887,8 +3551,7 @@ function onPlayerKeydown(ev) {
     }
     ev.preventDefault();
     togglePlayerPlayback();
-    if (hudHidden && enter) flashPlayer($("player-video").paused ? "❚❚" : "▶");
-    else showPlayerHud();
+    showPlayerHud();
     return true;
   }
   if (code === 415) { ev.preventDefault(); $("player-video").play().catch(() => {}); return true; }
@@ -2912,7 +3575,7 @@ function onPlayerKeydown(ev) {
   if ((ev.key === "ArrowUp" || ev.key === "ArrowDown") && hudHidden) {
     ev.preventDefault();
     revealPlayerHud();
-    $("player-toggle").focus();
+    focusHudNode($("player-toggle"));
     return true;
   }
   if (ev.key === "ArrowUp" || ev.key === "ArrowDown") {
@@ -3127,7 +3790,14 @@ async function openCast(path, name) {
   if ($("cast-step-scan")) $("cast-step-scan").classList.add("hidden");
   if ($("cast-manual-box")) $("cast-manual-box").classList.add("hidden");
   if ($("cast-devices")) $("cast-devices").innerHTML = "";
-  pushAppHistory({ screen: "emitir" });
+  if (playerIsOpen()) {
+    state.playerPanelReturn = $("player-stage") && !$("player-stage").classList.contains("hidden")
+      ? "player-cast-stage"
+      : "player-cast";
+    pushPlayerPanelHistory();
+  } else {
+    pushAppHistory({ screen: "emitir" });
+  }
   refreshCastStatus(true);
 }
 
@@ -3141,6 +3811,7 @@ function pickCastType(kind) {
 
 function closeCast() {
   $("cast-modal").classList.add("hidden");
+  if (playerIsOpen() && !playerPanelOpen()) clearPlayerPanelHistory();
 }
 
 function renderCastDevices() {
@@ -3257,6 +3928,9 @@ function closePlayer() {
   state.pretranscodeId = "";
   stopHlsSession();
   const video = $("player-video");
+  state.userPaused = true;
+  state.playerFinished = true;
+  stopPlayerWatchdog();
   if (video) {
     video.pause();
     video.removeAttribute("src");
@@ -3270,6 +3944,8 @@ function closePlayer() {
   state.playerCues = [];
   state.playerSubPrefetch = null;
   state.playerStarting = false;
+  state.preparingSubtitles = false;
+  state.playerHlsPlaybackStarted = false;
   state.playerSubGen = (state.playerSubGen || 0) + 1;
   stopSubtitleTick();
   showSubtitleWait(false);
@@ -3388,11 +4064,33 @@ async function decidePair(code, approve) {
   }
 }
 
-function sourceStatus(source) {
+function providerItem(source) {
   const p = state.providers || {};
-  const item = source === "openlist" ? p.openlist : source === "google_drive" ? p.google_drive : p.kumoyami;
+  return source === "openlist" ? p.openlist : source === "google_drive" ? p.google_drive : p.kumoyami;
+}
+
+function providerAccounts(source) {
+  const item = providerItem(source);
+  if (item && Array.isArray(item.accounts) && item.accounts.length) return item.accounts;
+  if (item && item.connected) {
+    return [{
+      id: (item.profile && item.profile.id) || source,
+      label: item.user || item.base_url || providerTitle(source),
+      user: item.user || "",
+      connected: true,
+      active: true,
+    }];
+  }
+  return [];
+}
+
+function sourceStatus(source) {
+  const item = providerItem(source);
   if (!item) return "Sin datos";
-  return item.connected ? `Conectado${item.user ? " como " + item.user : ""}` : "Sin conexión";
+  const accounts = providerAccounts(source);
+  if (accounts.length > 1) return `${accounts.length} cuentas`;
+  if (item.connected) return `Conectado${item.user ? " como " + item.user : ""}`;
+  return "Sin conexión";
 }
 
 function providerTitle(source) {
@@ -3402,9 +4100,8 @@ function providerTitle(source) {
 }
 
 function providerConnected(source) {
-  const p = state.providers || {};
-  const item = source === "openlist" ? p.openlist : source === "google_drive" ? p.google_drive : p.kumoyami;
-  return !!(item && item.connected);
+  const item = providerItem(source);
+  return !!(item && item.connected) || providerAccounts(source).length > 0;
 }
 
 function refreshProviderUi() {
@@ -3436,56 +4133,175 @@ function renderDrives() {
   root.innerHTML = `
     <h2>Unidades remotas</h2>
     <div class="grid-2">
-      ${["google_drive", "openlist", "kumoyami"].map((source) => `
-        <button type="button" class="card provider-card" data-cloud-provider="${source}">
-          <span class="material-symbols-rounded">${source === "google_drive" ? "add_to_drive" : source === "kumoyami" ? "cloud_sync" : "cloud"}</span>
-          <strong>${providerTitle(source)}</strong>
-          <div class="muted">${esc(sourceStatus(source))}</div>
-        </button>`).join("")}
+      ${["google_drive", "openlist", "kumoyami"].map((source) => {
+        const accounts = providerAccounts(source);
+        return `<article class="card provider-card cloud-provider-card">
+          <button type="button" class="drive-open" data-cloud-provider="${source}">
+            <span class="material-symbols-rounded">${source === "google_drive" ? "add_to_drive" : source === "kumoyami" ? "cloud_sync" : "cloud"}</span>
+            <strong>${providerTitle(source)}</strong>
+            <div class="muted">${esc(sourceStatus(source))}</div>
+          </button>
+          ${accounts.length === 1 ? `<button type="button" class="icon-btn drive-menu-btn" data-cloud-provider-menu="${source}" aria-label="Acciones de ${providerTitle(source)}" title="Más"><span class="material-symbols-rounded">more_vert</span></button>` : ""}
+        </article>`;
+      }).join("")}
     </div>`;
   root.querySelectorAll("[data-cloud-provider]").forEach((btn) => {
-    btn.onclick = () => {
-      state.drives.source = btn.dataset.cloudProvider;
-      state.cloudLevel = "accounts";
-      renderDrives();
+    btn.onclick = () => openCloudProvider(btn.dataset.cloudProvider);
+  });
+  root.querySelectorAll("[data-cloud-provider-menu]").forEach((btn) => {
+    btn.onclick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const source = btn.dataset.cloudProviderMenu;
+      const account = providerAccounts(source)[0];
+      openCloudProviderMenu(source, account && account.id);
     };
   });
 }
 
+function openCloudProvider(source) {
+  state.drives.source = source;
+  const accounts = providerAccounts(source);
+  if (!accounts.length) {
+    startCloudEdit(source, "", true, "providers");
+    return;
+  }
+  if (accounts.length === 1) {
+    openCloudAccount(source, accounts[0].id);
+    return;
+  }
+  state.cloudLevel = "accounts";
+  renderDrives();
+}
+
+function cloudHomeLevel(source) {
+  return providerAccounts(source).length > 1 ? "accounts" : "providers";
+}
+
+function startCloudEdit(source, accountId, adding, returnLevel) {
+  state.drives.source = source;
+  state.cloudEdit = source;
+  state.cloudAccountId = accountId || "";
+  state.cloudAdding = !!adding;
+  state.cloudEditReturn = returnLevel || cloudHomeLevel(source);
+  renderDrives();
+}
+
+function cloudTargetPayload() {
+  if (state.cloudAdding) return { create_new: true };
+  if (state.cloudAccountId) return { profile_id: state.cloudAccountId };
+  return {};
+}
+
 function renderCloudAccounts(root) {
   const source = state.drives.source;
-  const connected = providerConnected(source);
-  const p = state.providers || {};
-  const item = source === "openlist" ? p.openlist : source === "google_drive" ? p.google_drive : p.kumoyami;
-  const label = (item && (item.user || item.base_url || item.client_id)) || providerTitle(source);
+  const accounts = providerAccounts(source);
   root.innerHTML = `
     <div class="cloud-toolbar">
       <button type="button" class="icon-btn" id="cloud-back" aria-label="Volver"><span class="material-symbols-rounded">arrow_back</span></button>
       <h2 style="flex:1;margin:0">${providerTitle(source)}</h2>
       <button type="button" class="icon-btn" id="cloud-add" aria-label="Agregar cuenta" title="Agregar"><span class="material-symbols-rounded">add</span></button>
     </div>
-    ${connected ? `<article class="card account-card">
-      <button type="button" class="drive-open" id="cloud-open-account">
-        <strong>${esc(label)}</strong>
-        <div class="muted">${esc(sourceStatus(source))}</div>
-      </button>
-      <div class="row">
-        <button type="button" class="btn small ghost" id="cloud-edit">Editar</button>
-        <button type="button" class="btn small danger" id="cloud-delete">Eliminar</button>
-      </div>
-    </article>` : `<div class="card muted">No hay cuentas conectadas. Pulsa + para agregar una.</div>`}
+    <div class="stack">
+      ${accounts.map((account) => `<article class="card account-card">
+        <button type="button" class="drive-open" data-cloud-account="${esc(account.id)}">
+          <strong>${esc(account.label || account.user || account.name || providerTitle(source))}</strong>
+          <div class="muted">${account.connected ? "Conectada" : "Guardada"}</div>
+        </button>
+        <button type="button" class="icon-btn drive-menu-btn" data-cloud-account-menu="${esc(account.id)}" aria-label="Acciones de ${esc(account.label || account.name || "cuenta")}" title="Más"><span class="material-symbols-rounded">more_vert</span></button>
+      </article>`).join("") || `<div class="card muted">No hay cuentas conectadas. Pulsa + para agregar una.</div>`}
+    </div>
   `;
   $("cloud-back").onclick = () => { state.cloudLevel = "providers"; renderDrives(); };
-  $("cloud-add").onclick = () => { state.cloudEdit = source; renderDrives(); };
-  if ($("cloud-open-account")) $("cloud-open-account").onclick = () => openCloudAccount(source);
-  if ($("cloud-edit")) $("cloud-edit").onclick = () => { state.cloudEdit = source; renderDrives(); };
-  if ($("cloud-delete")) $("cloud-delete").onclick = () => deleteCloudAccount(source);
+  $("cloud-add").onclick = () => startCloudEdit(source, "", true, "accounts");
+  root.querySelectorAll("[data-cloud-account]").forEach((btn) => {
+    btn.onclick = () => openCloudAccount(source, btn.dataset.cloudAccount);
+  });
+  root.querySelectorAll("[data-cloud-account-menu]").forEach((btn) => {
+    btn.onclick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openCloudAccountMenu(source, btn.dataset.cloudAccountMenu);
+    };
+  });
 }
 
-async function openCloudAccount(source) {
+function openCloudProviderMenu(source, accountId) {
+  openActionScreen({
+    title: providerTitle(source),
+    primary: "Cerrar",
+    body: `<div class="choice-list">
+      <button type="button" class="choice" data-cloud-act="edit">Editar cuenta</button>
+      <button type="button" class="choice" data-cloud-act="reconnect">Reconectar</button>
+      <button type="button" class="choice" data-cloud-act="add">Agregar otra cuenta</button>
+      <button type="button" class="choice" data-cloud-act="delete">Eliminar cuenta</button>
+    </div>`,
+  });
+  bindCloudMenuActions(source, accountId, "providers");
+}
+
+function openCloudAccountMenu(source, accountId) {
+  const account = providerAccounts(source).find((item) => item.id === accountId) || {};
+  openActionScreen({
+    title: account.label || account.name || providerTitle(source),
+    primary: "Cerrar",
+    body: `<div class="choice-list">
+      <button type="button" class="choice" data-cloud-act="edit">Editar cuenta</button>
+      <button type="button" class="choice" data-cloud-act="delete">Eliminar cuenta</button>
+    </div>`,
+  });
+  bindCloudMenuActions(source, accountId, state.cloudLevel === "browse" ? "browse" : "accounts");
+}
+
+function bindCloudMenuActions(source, accountId, returnLevel) {
+  setTimeout(() => {
+    document.querySelectorAll("[data-cloud-act]").forEach((btn) => {
+      btn.onclick = async () => {
+        const act = btn.dataset.cloudAct;
+        closeActionScreen(false);
+        if (act === "edit") startCloudEdit(source, accountId, false, returnLevel);
+        else if (act === "add") startCloudEdit(source, "", true, returnLevel);
+        else if (act === "reconnect") await reconnectCloudAccount(source, accountId);
+        else if (act === "delete") await deleteCloudAccount(source, accountId);
+      };
+    });
+  }, 20);
+}
+
+async function reconnectCloudAccount(source, accountId) {
+  try {
+    if (accountId && accountId !== source) {
+      await api(`/api/v1/providers/${source}/accounts/${encodeURIComponent(accountId)}/activate`, { method: "POST" });
+    } else if (source === "google_drive") {
+      await api("/api/v1/gdrive/test", { method: "POST", json: cloudTargetPayload() });
+    } else if (source === "kumoyami") {
+      await api("/api/v1/kumoyami/test", { method: "POST", json: cloudTargetPayload() });
+    }
+    toast("Cuenta reconectada");
+    await refreshProviders();
+    renderDrives();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function openCloudAccount(source, accountId) {
   state.cloudLevel = "browse";
   state.drives.source = source;
+  state.cloudAccountId = accountId || state.cloudAccountId || "";
   state.drives.selected = new Set();
+  const account = providerAccounts(source).find((item) => item.id === state.cloudAccountId);
+  if (account && account.id && account.id !== source && !account.connected) {
+    try {
+      await api(`/api/v1/providers/${source}/accounts/${encodeURIComponent(account.id)}/activate`, { method: "POST" });
+      await refreshProviders();
+    } catch (err) {
+      state.cloudLevel = cloudHomeLevel(source);
+      toast(err.message);
+      renderDrives();
+      return;
+    }
+  }
   if (source === "google_drive") {
     state.drives.path = "roots";
     state.drives.crumbs = [{ path: "roots", name: "Google Drive" }];
@@ -3500,13 +4316,17 @@ async function openCloudAccount(source) {
   await switchDrive(source);
 }
 
-async function deleteCloudAccount(source) {
+async function deleteCloudAccount(source, accountId) {
   if (!(await askConfirm("Eliminar cuenta", "¿Desconectar esta cuenta?"))) return;
   try {
-    if (source === "google_drive") await api("/api/v1/gdrive/disconnect", { method: "POST", json: {} });
+    if (accountId && accountId !== source) {
+      await api(`/api/v1/providers/${source}/accounts/${encodeURIComponent(accountId)}`, { method: "DELETE" });
+    } else if (source === "google_drive") await api("/api/v1/gdrive/disconnect", { method: "POST", json: {} });
     else if (source === "kumoyami") await api("/api/v1/kumoyami/disconnect", { method: "POST", json: {} });
     else await api("/api/v1/providers/openlist/connect", { method: "POST", json: { base_url: "", username: "", password: "" } });
     await refreshProviders();
+    state.cloudAccountId = "";
+    state.cloudLevel = providerAccounts(source).length > 1 ? "accounts" : "providers";
     renderDrives();
   } catch (err) {
     toast(err.message);
@@ -3521,6 +4341,7 @@ function renderCloudBrowse(root) {
       <button type="button" class="icon-btn" id="cloud-browse-back" aria-label="Volver"><span class="material-symbols-rounded">arrow_back</span></button>
       <div class="crumbs" id="drive-crumbs"></div>
       <button type="button" class="icon-btn" id="cloud-view" aria-label="Cambiar vista"><span class="material-symbols-rounded">${view === "grid" ? "view_list" : "grid_view"}</span></button>
+      <button type="button" class="icon-btn drive-menu-btn" id="cloud-browse-menu" aria-label="Acciones de la cuenta" title="Más"><span class="material-symbols-rounded">more_vert</span></button>
     </div>
     <div class="error" id="drive-error">${esc(d.browseError || "")}</div>
     <div id="drive-list" class="${view === "grid" ? "file-grid" : "file-table"}"></div>
@@ -3537,14 +4358,19 @@ function renderCloudBrowse(root) {
       d.crumbs.pop();
       const crumb = d.crumbs[d.crumbs.length - 1];
       if (crumb.path === "roots") {
-        openCloudAccount("google_drive");
+        openCloudAccount("google_drive", state.cloudAccountId);
         return;
       }
       browseDrive(crumb.path, crumb.name, true);
       return;
     }
-    state.cloudLevel = "accounts";
+    state.cloudLevel = cloudHomeLevel(d.source);
     renderDrives();
+  };
+  $("cloud-browse-menu").onclick = () => {
+    const accountId = state.cloudAccountId || ((providerAccounts(d.source)[0] || {}).id);
+    if (providerAccounts(d.source).length > 1) openCloudAccountMenu(d.source, accountId);
+    else openCloudProviderMenu(d.source, accountId);
   };
   $("cloud-view").onclick = () => {
     state.nasView = state.nasView === "grid" ? "list" : "grid";
@@ -3556,7 +4382,7 @@ function renderCloudBrowse(root) {
     btn.onclick = () => {
       const crumb = d.crumbs[Number(btn.dataset.crumb)];
       d.crumbs = d.crumbs.slice(0, Number(btn.dataset.crumb) + 1);
-      if (crumb.path === "roots") openCloudAccount("google_drive");
+      if (crumb.path === "roots") openCloudAccount("google_drive", state.cloudAccountId);
       else browseDrive(crumb.path, crumb.name, true);
     };
   });
@@ -3678,10 +4504,19 @@ function cloudConfigHtml(source) {
 }
 
 function bindCloudConfig(source) {
-  $("cloud-edit-back").onclick = () => { state.cloudEdit = ""; state.cloudLevel = "accounts"; renderDrives(); };
+  $("cloud-edit-back").onclick = () => {
+    state.cloudEdit = "";
+    state.cloudAdding = false;
+    state.cloudLevel = state.cloudEditReturn || "providers";
+    renderDrives();
+  };
   if (source === "openlist") {
     $("ol-connect").onclick = () => connectProvider("openlist", {
-      base_url: $("ol-url").value, username: $("ol-user").value, password: $("ol-pass").value,
+      base_url: $("ol-url").value,
+      username: $("ol-user").value,
+      password: $("ol-pass").value,
+      name: $("ol-user").value || "OpenList",
+      ...cloudTargetPayload(),
     });
     return;
   }
@@ -3701,6 +4536,8 @@ function bindCloudConfig(source) {
     username: $("ku-user").value,
     password: $("ku-pass").value,
     token: $("ku-token").value,
+    name: $("ku-user").value || "KumoYami",
+    ...cloudTargetPayload(),
   });
   $("ku-resolve").onclick = resolveKumoCode;
   $("ku-patreon").onclick = startKumoPatreon;
@@ -3737,6 +4574,180 @@ function openCloudLinkPrompt() {
   });
 }
 
+function formatUptime(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  if (days > 0) return `${days} día${days === 1 ? "" : "s"}, ${hours} h ${mins} min`;
+  if (hours > 0) return `${hours} h ${mins} min`;
+  return `${mins} min`;
+}
+
+function tempLevel(celsius) {
+  if (celsius == null || !Number.isFinite(Number(celsius))) return "";
+  const value = Number(celsius);
+  if (value >= 80) return "hot";
+  if (value >= 65) return "warm";
+  return "";
+}
+
+function tempLabel(celsius) {
+  const level = tempLevel(celsius);
+  if (celsius == null || !Number.isFinite(Number(celsius))) return "";
+  if (level === "hot") return "alto";
+  if (level === "warm") return "tibio";
+  return "normal";
+}
+
+function sparklineSvg(history) {
+  const values = (history || []).map((value) => Number(value) || 0);
+  if (values.length < 2) return `<svg class="sparkline" viewBox="0 0 120 36" aria-hidden="true"></svg>`;
+  const max = Math.max(100, ...values);
+  const points = values.map((value, index) => {
+    const x = (index / (values.length - 1)) * 120;
+    const y = 34 - (value / max) * 30;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(" ");
+  return `<svg class="sparkline" viewBox="0 0 120 36" aria-hidden="true"><polyline fill="none" stroke="#FFB956" stroke-width="2" points="${points}"></polyline></svg>`;
+}
+
+function systemStatusGlance(status) {
+  if (!status) return "CPU — · RAM — · Temp — · Encendido —";
+  const cpu = Math.round((status.cpu && status.cpu.usage_percent) || 0);
+  const mem = status.memory || {};
+  const ram = mem.total_bytes ? `${Math.round((mem.used_bytes / mem.total_bytes) * 100)}%` : "—";
+  const temp = status.primary_temp_c == null ? "—" : `${Math.round(status.primary_temp_c)} °C`;
+  return `CPU ${cpu}% · RAM ${ram} · Temp ${temp} · Encendido ${formatUptime(status.uptime_secs)}`;
+}
+
+function paintSystemStatus() {
+  const status = state.systemStatus;
+  if ($("system-status-glance")) $("system-status-glance").textContent = systemStatusGlance(status);
+  const screen = $("system-status-screen");
+  if (!screen || screen.classList.contains("hidden")) return;
+  const focusedId = document.activeElement && document.activeElement.id;
+  if (!status) {
+    screen.innerHTML = `
+      <div class="row system-status-head">
+        <button type="button" class="icon-btn" id="system-status-back" aria-label="Atrás"><span class="material-symbols-rounded">arrow_back</span></button>
+        <h2>Estado del Mini PC</h2>
+      </div>
+      <div class="muted">Leyendo el estado del mini PC…</div>`;
+    $("system-status-back").onclick = () => closeSystemStatus(true);
+    try { $("system-status-back").focus(); } catch (_) {}
+    return;
+  }
+  const cpu = status.cpu || {};
+  const mem = status.memory || {};
+  const storage = status.storage || {};
+  const cores = (cpu.cores || []).map((value, index) => `
+    <div class="core-row"><span>Núcleo ${index + 1}</span><div class="bar"><span style="width:${Math.max(0, Math.min(100, value))}%"></span></div><strong>${Math.round(value)}%</strong></div>
+  `).join("");
+  const sensors = (status.temperatures || []).map((sensor) => `
+    <div class="sensor-row"><span>${esc(sensor.name)}</span><strong class="temp-pill ${tempLevel(sensor.celsius)}">${Number(sensor.celsius).toFixed(1)} °C</strong></div>
+  `).join("") || `<div class="muted">No hay sensores legibles.</div>`;
+  const ramPct = mem.total_bytes ? Math.round((mem.used_bytes / mem.total_bytes) * 100) : 0;
+  const swapPct = mem.swap_total_bytes ? Math.round((mem.swap_used_bytes / mem.swap_total_bytes) * 100) : 0;
+  const diskPct = storage.total_bytes ? Math.round((storage.used_bytes / storage.total_bytes) * 100) : 0;
+  const temp = status.primary_temp_c;
+  screen.innerHTML = `
+    <div class="row system-status-head">
+      <button type="button" class="icon-btn" id="system-status-back" aria-label="Atrás"><span class="material-symbols-rounded">arrow_back</span></button>
+      <h2>Estado del Mini PC</h2>
+    </div>
+    <div class="system-status-grid">
+      <section class="card">
+        <h3>CPU</h3>
+        <div class="system-big">${Math.round(cpu.usage_percent || 0)}%</div>
+        ${sparklineSvg(cpu.history)}
+        <div class="muted">${esc(cpu.model || "CPU")} · ${cpu.core_count || 0} núcleos</div>
+        <div class="muted">Carga ${Number((cpu.loadavg && cpu.loadavg["1m"]) || 0).toFixed(2)} · ${Number((cpu.loadavg && cpu.loadavg["5m"]) || 0).toFixed(2)} · ${Number((cpu.loadavg && cpu.loadavg["15m"]) || 0).toFixed(2)}</div>
+        <div class="core-list">${cores}</div>
+      </section>
+      <section class="card">
+        <h3>Memoria</h3>
+        <div>RAM ${fmtBytes(mem.used_bytes)} usados · ${fmtBytes(mem.available_bytes)} disponibles · ${fmtBytes(mem.total_bytes)}</div>
+        <div class="bar"><span style="width:${ramPct}%"></span></div>
+        <div class="muted">Caché ${fmtBytes(mem.cached_bytes)}</div>
+        <div>Swap ${fmtBytes(mem.swap_used_bytes)} de ${fmtBytes(mem.swap_total_bytes)}</div>
+        <div class="bar"><span style="width:${swapPct}%"></span></div>
+      </section>
+      <section class="card">
+        <h3>Temperatura</h3>
+        <div class="system-big"><span class="temp-pill ${tempLevel(temp)}">${temp == null ? "—" : `${Number(temp).toFixed(1)} °C`}</span></div>
+        <div class="muted">${temp == null ? "Sin sensor principal" : `Estado ${tempLabel(temp)}`}</div>
+        <div class="sensor-list">${sensors}</div>
+      </section>
+      <section class="card">
+        <h3>Almacenamiento del sistema</h3>
+        <div>${esc(storage.mount_point || "/")} · ${fmtBytes(storage.used_bytes)} usados · ${fmtBytes(storage.free_bytes)} libres · ${fmtBytes(storage.total_bytes)}</div>
+        <div class="bar"><span style="width:${diskPct}%"></span></div>
+      </section>
+      <section class="card">
+        <h3>Tiempo encendido y sistema</h3>
+        <div class="system-big">${esc(formatUptime(status.uptime_secs))}</div>
+        <div>Host: ${esc(status.hostname || "—")}</div>
+        <div>Kernel: ${esc(status.kernel || "—")}</div>
+        <div>Arquitectura: ${esc(status.arch || "—")}</div>
+        <div>WireGuard: <span class="offline-pill ${status.wireguard_up ? "wg-up" : ""}">${status.wireguard_up ? "wg0 activo" : "wg0 apagado"}</span></div>
+      </section>
+    </div>`;
+  $("system-status-back").onclick = () => closeSystemStatus(true);
+  const keep = focusedId && $(focusedId);
+  try { (keep || $("system-status-back")).focus(); } catch (_) {}
+}
+
+function openSystemStatus() {
+  state.systemStatusOpen = true;
+  document.body.classList.add("system-status-open");
+  $("system-status-screen").classList.remove("hidden");
+  startSystemStatusPoll();
+  paintSystemStatus();
+}
+
+function closeSystemStatus(focusCard) {
+  state.systemStatusOpen = false;
+  stopSystemStatusPoll();
+  document.body.classList.remove("system-status-open");
+  const screen = $("system-status-screen");
+  if (screen) {
+    screen.classList.add("hidden");
+    screen.innerHTML = "";
+  }
+  paintSystemStatus();
+  if (focusCard && $("open-system-status")) $("open-system-status").focus();
+}
+
+async function refreshSystemStatusGlance() {
+  if (state.tab !== "ajustes" || state.systemStatusOpen) return;
+  try {
+    state.systemStatus = await api("/api/v1/system/status");
+    paintSystemStatus();
+  } catch (_) {}
+}
+
+function startSystemStatusPoll() {
+  if (state.systemStatusTimer) return;
+  const tick = async () => {
+    state.systemStatusTimer = null;
+    if (!state.systemStatusOpen) return;
+    try {
+      state.systemStatus = await api("/api/v1/system/status");
+      paintSystemStatus();
+    } catch (_) {}
+    if (state.systemStatusOpen) {
+      state.systemStatusTimer = setTimeout(tick, 2000);
+    }
+  };
+  tick();
+}
+
+function stopSystemStatusPoll() {
+  clearTimeout(state.systemStatusTimer);
+  state.systemStatusTimer = null;
+}
+
 function renderSettings() {
   const s = state.settings || {};
   const style = state.subStyle || loadSubStyle();
@@ -3744,6 +4755,15 @@ function renderSettings() {
   root.innerHTML = `
     <h2>Ajustes</h2>
     <div class="stack">
+      <button type="button" class="card system-status-card" id="open-system-status">
+        <div class="system-status-card-row">
+          <div>
+            <h3>Estado del Mini PC</h3>
+            <div class="muted" id="system-status-glance">CPU — · RAM — · Temp — · Encendido —</div>
+          </div>
+          <span class="material-symbols-rounded">chevron_right</span>
+        </div>
+      </button>
       <section class="card">
         <h3>Subtítulos</h3>
         <label>Fuente
@@ -3849,6 +4869,8 @@ function renderSettings() {
   $("set-sub-color").oninput = syncSettingsSubs;
   $("set-sub-bold").onchange = syncSettingsSubs;
   $("logout").onclick = logout;
+  if ($("open-system-status")) $("open-system-status").onclick = () => openSystemStatus();
+  paintSystemStatus();
 }
 
 async function switchDrive(source) {
@@ -3906,7 +4928,7 @@ async function searchDrive() {
   const q = (state.drives.query || "").trim();
   if (!q) {
     if (state.drives.path === "roots") {
-      await openCloudAccount("google_drive");
+      await openCloudAccount("google_drive", state.cloudAccountId);
       return;
     }
     await browseDrive(state.drives.path, "", true);
@@ -3992,7 +5014,7 @@ async function importDriveJson(text) {
   try {
     await api("/api/v1/gdrive/import-json", {
       method: "POST",
-      json: { json: text, folder: $("gd-folder") ? $("gd-folder").value : "" },
+      json: { json: text, folder: $("gd-folder") ? $("gd-folder").value : "", ...cloudTargetPayload() },
     });
     toast("JSON de Google Drive importado");
     await refreshProviders();
@@ -4010,6 +5032,7 @@ async function startDriveOauth() {
         client_id: $("gd-id").value,
         client_secret: $("gd-secret").value,
         folder: $("gd-folder").value,
+        ...cloudTargetPayload(),
       },
     });
     $("gd-oauth-box").classList.remove("hidden");
@@ -4046,6 +5069,7 @@ async function testDrive() {
         client_id: $("gd-id").value,
         client_secret: $("gd-secret").value,
         folder: $("gd-folder").value,
+        ...cloudTargetPayload(),
       },
     });
     toast("Conexión con Google Drive correcta");
@@ -4075,6 +5099,7 @@ function kumoFields() {
     username: $("ku-user") ? $("ku-user").value : "",
     password: $("ku-pass") ? $("ku-pass").value : "",
     token: $("ku-token") ? $("ku-token").value : "",
+    ...cloudTargetPayload(),
   };
 }
 
@@ -4101,7 +5126,7 @@ async function resolveKumoCode() {
   try {
     const data = await api("/api/v1/kumoyami/resolve", {
       method: "POST",
-      json: { server_code: $("ku-code").value },
+      json: { server_code: $("ku-code").value, ...cloudTargetPayload() },
     });
     if ($("ku-url") && data.files_url) $("ku-url").value = data.files_url;
     if ($("ku-library") && data.library_url) $("ku-library").value = data.library_url;
@@ -4167,7 +5192,14 @@ async function connectProvider(source, body) {
     await api(`/api/v1/providers/${source}/connect`, { method: "POST", json: body });
     toast("Conectado");
     await refreshProviders();
-    refreshProviderUi();
+    state.cloudEdit = "";
+    state.cloudAdding = false;
+    const accounts = providerAccounts(source);
+    if (accounts.length === 1) await openCloudAccount(source, accounts[0].id);
+    else {
+      state.cloudLevel = accounts.length > 1 ? "accounts" : "providers";
+      renderDrives();
+    }
   } catch (err) {
     toast(err.message);
   }
@@ -4237,7 +5269,23 @@ function playerIsOpen() {
 
 function playerBackKey(ev) {
   const code = ev.keyCode || ev.which;
-  return code === 461 || ev.key === "Escape" || ev.key === "Backspace" || ev.key === "GoBack" || ev.key === "BrowserBack";
+  return code === 461
+    || ev.key === "Escape"
+    || ev.key === "Backspace"
+    || ev.key === "GoBack"
+    || ev.key === "BrowserBack"
+    || ev.key === "Back";
+}
+
+function onPlayerBackCapture(ev) {
+  if (!playerIsOpen() || !playerBackKey(ev)) return;
+  const tag = (ev.target && ev.target.tagName) || "";
+  const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+  if (ev.key === "Backspace" && typing) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  ev.stopImmediatePropagation();
+  handlePlayerBack(ev);
 }
 
 function onAppPopState(ev) {
@@ -4248,6 +5296,11 @@ function onAppPopState(ev) {
   }
   if (playerIsOpen()) {
     handlePlayerBack(ev);
+    return;
+  }
+  if (state.systemStatusOpen) {
+    closeSystemStatus(true);
+    pushAppHistory({ tab: state.tab, path: state.nasPath || "" });
     return;
   }
   if (!data.kitsu) {
@@ -5000,6 +6053,8 @@ function openPlayerStylePanel() {
   $("player-tracks-panel").classList.add("hidden");
   $("player-style-panel").classList.remove("hidden");
   fillSubtitleFontList();
+  state.playerPanelReturn = "player-subs-btn";
+  pushPlayerPanelHistory();
   syncPlayerPanelOpen();
   showPlayerHud(true);
 }
@@ -5007,6 +6062,7 @@ function openPlayerStylePanel() {
 function closePlayerStylePanel() {
   if ($("player-style-panel")) $("player-style-panel").classList.add("hidden");
   syncPlayerPanelOpen();
+  if (!playerPanelOpen()) clearPlayerPanelHistory();
 }
 
 function fillSubtitleFontList() {
@@ -5109,6 +6165,11 @@ function hudHasRemoteFocus() {
 
 function closePlayerSubpanels() {
   let closed = false;
+  if ($("player-panel-ficha") && state.panelFichaOpen) {
+    state.panelFichaOpen = false;
+    renderMediaMeta();
+    return true;
+  }
   if ($("player-style-panel") && !$("player-style-panel").classList.contains("hidden")) {
     closePlayerStylePanel();
     closed = true;
@@ -5130,6 +6191,11 @@ function closePlayerSubpanels() {
 
 function handlePlayerBack(ev) {
   if (!playerIsOpen()) return false;
+  if (ev && typeof ev.preventDefault === "function") {
+    ev.preventDefault();
+    ev.stopPropagation?.();
+    ev.stopImmediatePropagation?.();
+  }
   const fromPop = !!(ev && ev.type === "popstate");
   const now = Date.now();
   if (now - (state.playerBackAt || 0) < 450) {
@@ -5138,7 +6204,14 @@ function handlePlayerBack(ev) {
   }
   state.playerBackAt = now;
   if (closePlayerSubpanels()) {
-    showPlayerHud();
+    restorePlayerPanelFocus();
+    if (fromPop) pushPlayerHistory();
+    else clearPlayerPanelHistory();
+    return true;
+  }
+  if (preplayOpen() && state.fichaOpen) {
+    state.fichaOpen = false;
+    renderMediaMeta();
     if (fromPop) pushPlayerHistory();
     return true;
   }
@@ -5162,6 +6235,8 @@ function onAppKeydown(ev) {
     if (!(ev.key === "Backspace" && typing)) {
       enableTvMode();
       ev.preventDefault();
+      ev.stopPropagation();
+      ev.stopImmediatePropagation();
       handlePlayerBack(ev);
       return;
     }
@@ -5194,6 +6269,10 @@ function onAppKeydown(ev) {
     return;
   }
   if (ev.key === "Escape") {
+    if (state.systemStatusOpen) {
+      closeSystemStatus(true);
+      return;
+    }
     if (state.nasSelected.size || state.nasSelecting) {
       clearNasSelection();
       return;
@@ -5231,6 +6310,10 @@ function handleAppBack() {
     handlePlayerBack();
     return;
   }
+  if (state.systemStatusOpen) {
+    closeSystemStatus(true);
+    return;
+  }
   if (closeTopScreen()) return;
   if ($("drive-screen") && !$("drive-screen").classList.contains("hidden")) {
     $("drive-screen").classList.add("hidden");
@@ -5247,9 +6330,15 @@ function handleAppBack() {
     return;
   }
   if (state.tab === "drives" && (state.cloudEdit || state.cloudLevel !== "providers")) {
-    if (state.cloudEdit) state.cloudEdit = "";
-    else if (state.cloudLevel === "browse") state.cloudLevel = "accounts";
-    else state.cloudLevel = "providers";
+    if (state.cloudEdit) {
+      state.cloudEdit = "";
+      state.cloudAdding = false;
+      state.cloudLevel = state.cloudEditReturn || "providers";
+    } else if (state.cloudLevel === "browse") {
+      state.cloudLevel = cloudHomeLevel(state.drives.source);
+    } else {
+      state.cloudLevel = "providers";
+    }
     renderDrives();
     return;
   }
@@ -5349,26 +6438,86 @@ async function openItemDetails(entry) {
   }
 }
 
-function openDriveMenu(path, name) {
+function openDriveMenu(path, name, serial, power) {
+  const powerAction = power === "standby"
+    ? `<button type="button" class="choice" data-drive-act="wake">Despertar disco</button>`
+    : `<button type="button" class="choice" data-drive-act="sleep">Dormir disco (Standby)</button>`;
   openActionScreen({
     title: name || path,
     primary: "Cerrar",
     body: `<div class="choice-list">
-      <button type="button" class="choice" data-drive-act="smart">Informe SMART</button>
-      <button type="button" class="choice" data-drive-act="sleep">Dormir disco</button>
-      <button type="button" class="choice" data-drive-act="wake">Despertar disco</button>
-      <button type="button" class="choice" data-drive-act="unmount">Desmontar seguro</button>
+      <button type="button" class="choice" data-drive-act="smart">Reporte SMART</button>
+      ${powerAction}
+      <button type="button" class="choice" data-drive-act="unmount">Desmontar de forma segura</button>
+      <button type="button" class="choice" data-drive-act="reindex">Actualizar catálogo offline</button>
     </div>`,
   });
   setTimeout(() => {
     document.querySelectorAll("[data-drive-act]").forEach((btn) => {
-      btn.onclick = () => {
+      btn.onclick = async () => {
         const act = btn.dataset.driveAct;
         closeActionScreen(false);
         if (act === "smart") openSmartReport(path, name);
         else if (act === "sleep") runDriveAction(path, "standby");
         else if (act === "wake") runDriveAction(path, "wake");
         else if (act === "unmount") confirmUnmount(path, name);
+        else if (act === "reindex") {
+          if (!serial) {
+            toast("Todavía no hay número de serie para este disco");
+            return;
+          }
+          try {
+            await api(`/api/v1/nas/catalog/${encodeURIComponent(serial)}/reindex`, { method: "POST" });
+            toast("Actualizando el catálogo offline");
+            await refreshNas();
+            renderNas();
+          } catch (err) {
+            toast(err.message);
+          }
+        }
+      };
+    });
+  }, 20);
+}
+
+function catalogDrive(serial) {
+  return ((state.catalog && state.catalog.drives) || []).find((drive) => drive.serial === serial) || null;
+}
+
+function openOfflineDriveMenu(serial) {
+  const drive = catalogDrive(serial) || { serial };
+  openActionScreen({
+    title: drive.last_label || serial,
+    primary: "Cerrar",
+    body: `<div class="choice-list">
+      <button type="button" class="choice" data-offline-act="info">Info del disco</button>
+      <button type="button" class="choice" data-offline-act="forget">Olvidar disco del catálogo</button>
+    </div>`,
+  });
+  setTimeout(() => {
+    document.querySelectorAll("[data-offline-act]").forEach((btn) => {
+      btn.onclick = async () => {
+        const act = btn.dataset.offlineAct;
+        closeActionScreen(false);
+        if (act === "info") {
+          openActionScreen({
+            title: "Info del disco",
+            primary: "Cerrar",
+            body: `<p><strong>${esc(drive.last_label || drive.last_mount_name || "Disco")}</strong></p>
+              <p>S/N ${esc(drive.serial || serial)}</p>
+              <p>Modelo: ${esc(drive.model || "Desconocido")}</p>
+              <p>Última vez visto: ${esc(drive.last_seen ? formatModified(drive.last_seen) : "—")}</p>`,
+          });
+        } else if (act === "forget") {
+          try {
+            await api(`/api/v1/nas/catalog/${encodeURIComponent(serial)}`, { method: "DELETE" });
+            toast("Disco olvidado del catálogo");
+            await refreshNas();
+            renderNas();
+          } catch (err) {
+            toast(err.message);
+          }
+        }
       };
     });
   }, 20);

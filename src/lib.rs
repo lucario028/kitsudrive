@@ -1,6 +1,7 @@
 //! Núcleo de Descargas OpenList: cliente HTTP, motor de colas, montajes y persistencia.
 
 pub mod cast;
+pub mod catalog;
 pub mod disk;
 pub mod engine;
 pub mod extract;
@@ -25,6 +26,7 @@ pub mod recursive;
 pub mod server;
 pub mod sessions;
 pub mod space;
+pub mod system_status;
 pub mod vault;
 
 pub use engine::DownloadManager;

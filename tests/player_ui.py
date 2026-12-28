@@ -65,24 +65,78 @@ def main():
         sub_meta = page.locator("#player-preplay-subs .choice-meta").first.inner_text()
         assert sub_meta in ("SRT", "ASS", "SSA", "PGS", "VTT", "DVD", "TX3G") or sub_meta, sub_meta
 
-        page.locator("#player-ficha-toggle").click()
         page.wait_for_function(
             "() => !document.getElementById('player-ficha').classList.contains('hidden')"
         )
-        ficha = page.locator("#player-ficha").inner_text()
+        layout = page.evaluate(
+            """() => {
+              const specs = document.querySelector('.preplay-specs').getBoundingClientRect();
+              const main = document.querySelector('.preplay-main').getBoundingClientRect();
+              return { specsX: specs.x, mainX: main.x, specsW: specs.width, mainW: main.width, width: window.innerWidth };
+            }"""
+        )
+        assert layout["specsX"] < layout["mainX"], layout
+        assert layout["specsW"] < layout["width"] * 0.36, layout
+        assert layout["mainW"] > layout["width"] * 0.55, layout
+        ficha = page.locator("#player-ficha").text_content()
         assert "Contenedor" in ficha and "Video" in ficha and "Remux" in ficha, ficha
-        if ARTIFACTS:
-            page.screenshot(
-                path=os.path.join(ARTIFACTS, "preplay_ficha_tecnica.png"),
-                full_page=False,
-            )
-
+        assert "Resolución" in ficha and "Canales" in ficha and "Formato" in ficha, ficha
+        page.evaluate(
+            """() => {
+              const none = document.querySelector('#player-preplay-subs [data-pre-sub=""]');
+              if (none) none.click();
+            }"""
+        )
+        page.wait_for_function(
+            "() => document.getElementById('player-ficha').textContent.includes('Ninguno')"
+        )
         page.evaluate(
             """() => {
               const playable = [...document.querySelectorAll('#player-preplay-subs [data-pre-sub]')]
                 .find((btn) => btn.dataset.preSub !== '' && !btn.disabled);
               if (playable) playable.click();
             }"""
+        )
+        page.wait_for_function(
+            "() => !document.getElementById('player-ficha').textContent.includes('Ninguno')"
+        )
+        page.locator("#player-preplay-audio .choice").nth(0).click()
+        page.wait_for_timeout(100)
+        if ARTIFACTS:
+            page.screenshot(
+                path=os.path.join(ARTIFACTS, "preplay_layout_1280.png"),
+                full_page=False,
+            )
+            page.set_viewport_size({"width": 1920, "height": 1080})
+            page.wait_for_timeout(150)
+            page.screenshot(
+                path=os.path.join(ARTIFACTS, "preplay_layout_1920.png"),
+                full_page=False,
+            )
+            page.set_viewport_size({"width": 1280, "height": 720})
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.wait_for_timeout(150)
+        mobile = page.evaluate(
+            """() => {
+              const specs = document.querySelector('.preplay-specs').getBoundingClientRect();
+              const main = document.querySelector('.preplay-main').getBoundingClientRect();
+              const toggle = document.getElementById('player-ficha-toggle').getBoundingClientRect();
+              const ficha = document.getElementById('player-ficha');
+              return {
+                stacked: specs.top >= main.bottom - 2,
+                toggleVisible: toggle.width > 0 && toggle.height > 0,
+                fichaHidden: ficha.classList.contains('hidden'),
+              };
+            }"""
+        )
+        assert mobile["stacked"] and mobile["toggleVisible"] and mobile["fichaHidden"], mobile
+        page.locator("#player-ficha-toggle").click()
+        page.wait_for_function(
+            "() => !document.getElementById('player-ficha').classList.contains('hidden')"
+        )
+        page.set_viewport_size({"width": 1280, "height": 720})
+        page.wait_for_function(
+            "() => !document.getElementById('player-ficha').classList.contains('hidden')"
         )
         page.evaluate("() => { state.playerSubPrefetch = null; }")
         page.route("**/api/v1/nas/media/subtitle**", delay_subs)

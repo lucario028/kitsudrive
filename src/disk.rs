@@ -77,6 +77,133 @@ pub struct SmartReport {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct DriveIdentity {
+    pub serial: String,
+    pub model: String,
+}
+
+/// Identifica un disco montado por su número de serie de hardware.
+/// `lsblk` va primero porque no despierta un disco en reposo. `smartctl -i`
+/// y el modo `-d sat` cubren puentes USB que ocultan el serial.
+pub fn drive_identity(nas_root: &Path, name: &str) -> DriveIdentity {
+    let folder = match drive_folder(nas_root, name) {
+        Ok(folder) => folder,
+        Err(_) => return DriveIdentity::default(),
+    };
+    if let Ok(mapped) = resolve_drive_device(nas_root, name) {
+        if mapped.independent_mount && mapped.device.starts_with("/dev/") {
+            if let Some(identity) = identity_from_lsblk(&mapped.device, &mapped.partition) {
+                if !identity.serial.is_empty() {
+                    return identity;
+                }
+            }
+            if let Some(identity) = identity_from_smartctl(&mapped.device) {
+                if !identity.serial.is_empty() {
+                    return identity;
+                }
+            }
+            if let Some(uuid) = partition_uuid(&mapped.partition) {
+                return DriveIdentity {
+                    serial: format!("uuid:{uuid}"),
+                    model: identity_from_lsblk(&mapped.device, &mapped.partition)
+                        .map(|item| item.model)
+                        .unwrap_or_default(),
+                };
+            }
+        }
+    }
+    fallback_folder_identity(&folder)
+}
+
+fn fallback_folder_identity(folder: &Path) -> DriveIdentity {
+    use std::os::unix::fs::MetadataExt;
+    match fs::metadata(folder) {
+        Ok(meta) => DriveIdentity {
+            serial: format!("inode-{}-{}", meta.dev(), meta.ino()),
+            model: String::new(),
+        },
+        Err(_) => DriveIdentity::default(),
+    }
+}
+
+fn identity_from_lsblk(device: &str, partition: &str) -> Option<DriveIdentity> {
+    if !command_exists("lsblk") {
+        return None;
+    }
+    let serial = lsblk_value(device, "SERIAL").unwrap_or_default();
+    let model = lsblk_value(device, "MODEL")
+        .or_else(|| lsblk_value(partition, "MODEL"))
+        .unwrap_or_default();
+    if serial.is_empty() && model.is_empty() {
+        return None;
+    }
+    Some(DriveIdentity {
+        serial: normalize_serial(&serial),
+        model,
+    })
+}
+
+fn lsblk_value(device: &str, column: &str) -> Option<String> {
+    if device.is_empty() {
+        return None;
+    }
+    let output = Command::new("lsblk")
+        .args(["-dn", "-o", column, device])
+        .output()
+        .ok()?;
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn partition_uuid(partition: &str) -> Option<String> {
+    if !command_exists("lsblk") || partition.is_empty() {
+        return None;
+    }
+    let output = Command::new("lsblk")
+        .args(["-dn", "-o", "UUID", partition])
+        .output()
+        .ok()?;
+    let uuid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if uuid.is_empty() {
+        None
+    } else {
+        Some(uuid)
+    }
+}
+
+fn identity_from_smartctl(device: &str) -> Option<DriveIdentity> {
+    if !command_exists("smartctl") {
+        return None;
+    }
+    for sat in [false, true] {
+        let mut cmd = Command::new("smartctl");
+        cmd.args(["-n", "standby", "-i", "-j"]);
+        if sat {
+            cmd.args(["-d", "sat"]);
+        }
+        cmd.arg(device);
+        let Ok(output) = cmd.output() else { continue };
+        let Ok(json) = serde_json::from_slice::<Value>(&output.stdout) else { continue };
+        let serial = normalize_serial(&json_str(&json, &["serial_number"]).unwrap_or_default());
+        let model = json_str(&json, &["model_name"])
+            .or_else(|| json_str(&json, &["scsi_model_name"]))
+            .unwrap_or_default();
+        if !serial.is_empty() {
+            return Some(DriveIdentity { serial, model });
+        }
+    }
+    None
+}
+
+pub fn normalize_serial(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn resolve_drive_device(nas_root: &Path, name: &str) -> Result<DriveDevice, String> {
     let folder = drive_folder(nas_root, name)?;
     let mountpoint = folder

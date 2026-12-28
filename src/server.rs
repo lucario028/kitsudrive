@@ -22,6 +22,7 @@ use crate::fonts;
 use crate::mounts::{detect_mounts, device_id_for_path, mount_for_path, space_for_path};
 use crate::nas_fs::{self, ConflictPolicy};
 use crate::nas_jobs::{FsJobRegistry, FsJobRequest};
+use crate::catalog::DriveCatalog;
 use crate::disk;
 use crate::hls::HlsRegistry;
 use crate::pretranscode::PretranscodeRegistry;
@@ -95,6 +96,7 @@ pub struct ServerState {
     kumo_patreon: Arc<Mutex<Option<PendingKumoPatreon>>>,
     kumo_poll_gen: Arc<AtomicU64>,
     pub cast: Arc<CastHub>,
+    pub catalog: Arc<DriveCatalog>,
 }
 
 #[derive(Clone)]
@@ -125,6 +127,8 @@ impl ServerState {
     ) -> Arc<Self> {
         let extract_queue = manager.extract_queue();
         let pretranscode_dir = paths.data_dir.join("pretranscode");
+        let catalog = DriveCatalog::open(&paths.config_dir, nas_root.clone());
+        catalog.start();
         Arc::new(Self {
             paths,
             manager,
@@ -142,6 +146,7 @@ impl ServerState {
             kumo_patreon: Arc::new(Mutex::new(None)),
             kumo_poll_gen: Arc::new(AtomicU64::new(0)),
             cast: CastHub::new(),
+            catalog,
         })
     }
 
@@ -316,7 +321,13 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/nas/drives/:name/wake", post(nas_drive_wake))
         .route("/api/v1/nas/drives/:name/unmount", post(nas_drive_unmount))
         .route("/api/v1/nas/list", get(nas_list))
+        .route("/api/v1/nas/catalog", get(nas_catalog))
+        .route("/api/v1/nas/catalog/:serial/list", get(nas_catalog_list))
+        .route("/api/v1/nas/catalog/:serial/search", get(nas_catalog_search))
+        .route("/api/v1/nas/catalog/:serial/reindex", post(nas_catalog_reindex))
+        .route("/api/v1/nas/catalog/:serial", delete(nas_catalog_forget))
         .route("/api/v1/nas/info", get(nas_info))
+        .route("/api/v1/system/status", get(system_status))
         .route("/api/v1/stream/pretranscode", post(pretranscode_start))
         .route("/api/v1/stream/pretranscode/:id", get(pretranscode_status))
         .route(
@@ -366,6 +377,14 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/kumoyami/disconnect", post(kumo_disconnect))
         .route("/api/v1/kumoyami/status", get(kumo_status))
         .route("/api/v1/providers/:source/connect", post(provider_connect))
+        .route(
+            "/api/v1/providers/:source/accounts/:id/activate",
+            post(provider_account_activate),
+        )
+        .route(
+            "/api/v1/providers/:source/accounts/:id",
+            delete(provider_account_delete),
+        )
         .route("/api/v1/providers/:source/browse", get(provider_browse))
         .route("/api/v1/providers/:source/search", get(provider_search))
         .route(
@@ -647,7 +666,7 @@ fn rel_of(root: &FsPath, path: &FsPath) -> String {
         .unwrap_or_default()
 }
 
-fn nas_drives_json(root: &FsPath) -> Vec<Value> {
+fn nas_drives_json_with_catalog(root: &FsPath, catalog: Option<&DriveCatalog>) -> Vec<Value> {
     let mut drives = Vec::new();
     let mounts = detect_mounts();
     if let Ok(entries) = fs::read_dir(root) {
@@ -661,6 +680,7 @@ fn nas_drives_json(root: &FsPath) -> Vec<Value> {
             let mount = mount_for_path(&mounts, &path);
             let folder = rel_of(root, &path.canonicalize().unwrap_or(path.clone()));
             let (power_state, temperature_c) = disk::drive_listing_telemetry(root, &folder);
+            let catalog_status = catalog.and_then(|item| item.status_for_mount(&folder));
             drives.push(json!({
                 "name": mount.map(|m| if m.label.is_empty() { name.clone() } else { m.label.clone() }).unwrap_or(name),
                 "path": folder,
@@ -670,6 +690,10 @@ fn nas_drives_json(root: &FsPath) -> Vec<Value> {
                 "used_bytes": total.saturating_sub(avail.max(free)),
                 "power_state": power_state,
                 "temperature_c": temperature_c,
+                "serial": catalog_status.as_ref().map(|item| item.0.clone()).unwrap_or_default(),
+                "model": catalog_status.as_ref().map(|item| item.1.clone()).unwrap_or_default(),
+                "indexing": catalog_status.as_ref().map(|item| item.2).unwrap_or(false),
+                "indexed_at": catalog_status.as_ref().map(|item| item.3).unwrap_or(0),
             }));
         }
     }
@@ -691,7 +715,8 @@ fn nas_drives_json(root: &FsPath) -> Vec<Value> {
 
 async fn nas_drives(State(state): State<Arc<ServerState>>) -> Json<Value> {
     let root = state.nas_root.clone();
-    let drives = tokio::task::spawn_blocking(move || nas_drives_json(&root))
+    let catalog = state.catalog.clone();
+    let drives = tokio::task::spawn_blocking(move || nas_drives_json_with_catalog(&root, Some(&catalog)))
         .await
         .unwrap_or_default();
     Json(json!({ "drives": drives }))
@@ -779,6 +804,80 @@ fn drive_busy_reason(state: &ServerState, name: &str) -> Option<String> {
     None
 }
 
+async fn nas_catalog(State(state): State<Arc<ServerState>>) -> Json<Value> {
+    let catalog = state.catalog.clone();
+    let drives = tokio::task::spawn_blocking(move || catalog.drives_json())
+        .await
+        .unwrap_or_default();
+    Json(json!({ "drives": drives }))
+}
+
+async fn nas_catalog_list(
+    State(state): State<Arc<ServerState>>,
+    Path(serial): Path<String>,
+    Query(query): Query<PathQuery>,
+) -> ApiResult<Json<Value>> {
+    let catalog = state.catalog.clone();
+    let path = query.path.unwrap_or_default();
+    let listed_path = path.clone();
+    let listed = tokio::task::spawn_blocking(move || catalog.list(&serial, &path))
+        .await
+        .map_err(|err| ApiError::bad(err.to_string()))?
+        .map_err(ApiError::bad)?;
+    let (drive, entries) = listed;
+    Ok(Json(json!({
+        "serial": drive.serial,
+        "model": drive.model,
+        "label": drive.last_label,
+        "path": listed_path.trim_matches('/'),
+        "drive": drive,
+        "entries": entries,
+    })))
+}
+
+async fn nas_catalog_search(
+    State(state): State<Arc<ServerState>>,
+    Path(serial): Path<String>,
+    Query(query): Query<CatalogSearchQuery>,
+) -> ApiResult<Json<Value>> {
+    let catalog = state.catalog.clone();
+    let needle = query.q.unwrap_or_default();
+    let hits = tokio::task::spawn_blocking(move || catalog.search(&serial, &needle))
+        .await
+        .map_err(|err| ApiError::bad(err.to_string()))?
+        .map_err(ApiError::bad)?;
+    Ok(Json(json!({ "entries": hits })))
+}
+
+async fn nas_catalog_reindex(
+    State(state): State<Arc<ServerState>>,
+    Path(serial): Path<String>,
+) -> ApiResult<Json<Value>> {
+    state.catalog.poll_once();
+    state
+        .catalog
+        .queue_reindex(&serial)
+        .map_err(ApiError::bad)?;
+    Ok(Json(json!({ "ok": true, "indexing": true })))
+}
+
+async fn nas_catalog_forget(
+    State(state): State<Arc<ServerState>>,
+    Path(serial): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let catalog = state.catalog.clone();
+    tokio::task::spawn_blocking(move || catalog.forget(&serial))
+        .await
+        .map_err(|err| ApiError::bad(err.to_string()))?
+        .map_err(ApiError::bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct CatalogSearchQuery {
+    q: Option<String>,
+}
+
 async fn nas_list(
     State(state): State<Arc<ServerState>>,
     Query(query): Query<PathQuery>,
@@ -822,9 +921,16 @@ async fn nas_list(
     });
     Ok(Json(json!({
         "path": rel.trim_start_matches('/'),
-        "drives": nas_drives_json(&state.nas_root),
+        "drives": nas_drives_json_with_catalog(&state.nas_root, Some(&state.catalog)),
         "entries": entries,
     })))
+}
+
+async fn system_status() -> Json<Value> {
+    let status = tokio::task::spawn_blocking(crate::system_status::read_status)
+        .await
+        .unwrap_or_else(|_| crate::system_status::read_status());
+    Json(json!(status))
 }
 
 async fn nas_info(
@@ -1120,10 +1226,12 @@ async fn nas_media_stream(
         .await
         .map_err(|e| ApiError::bad(e.to_string()))?
         .map_err(ApiError::bad)?;
-    let audio_codec = if tracks.audio_tracks.is_empty() {
-        None
+    let (audio_codec, audio_profile) = if tracks.audio_tracks.is_empty() {
+        (None, String::new())
     } else {
-        Some(media::audio_codec_for(&tracks, audio_index).map_err(ApiError::bad)?)
+        let (codec, profile) =
+            media::audio_codec_profile_for(&tracks, audio_index).map_err(ApiError::bad)?;
+        (Some(codec), profile)
     };
 
     // Remux con -c:v copy solo puede cortar en un fotograma clave. Un salto
@@ -1139,6 +1247,7 @@ async fn nas_media_stream(
                 &path,
                 audio_index,
                 audio_codec.as_deref().unwrap_or("aac"),
+                &audio_profile,
                 start,
             );
             let args = without_missing_audio(args, audio_codec.is_some());
@@ -1176,6 +1285,7 @@ async fn nas_media_stream(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "video/mp4")
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::ACCEPT_RANGES, "none")
         .header("X-Media-Mode", used.as_str())
         .body(Body::from_stream(stream))
         .map_err(|e| ApiError::bad(e.to_string()))
@@ -1523,22 +1633,20 @@ async fn start_ffmpeg(
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        // Un MKV con decenas de adjuntos puede llenar el pipe de stderr (64 KiB)
+        // y dejar ffmpeg bloqueado. Se descarta stderr para que nunca se llene.
+        .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("No se pudo ejecutar ffmpeg: {e}"))?;
-    if let Some(mut stderr) = child.stderr.take() {
-        tokio::spawn(async move {
-            let mut buf = [0u8; 1024];
-            while stderr.read(&mut buf).await.unwrap_or(0) > 0 {}
-        });
-    }
     let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| "ffmpeg no abrió la salida".to_string())?;
-    let mut buf = vec![0u8; 64 * 1024];
-    let read = tokio::time::timeout(Duration::from_secs(30), stdout.read(&mut buf)).await;
+    let mut buf = vec![0u8; 256 * 1024];
+    // El disco USB puede frenarse un momento si hay otra lectura pesada.
+    // El primer fragmento espera hasta 90 s antes de abortar el arranque.
+    let read = tokio::time::timeout(Duration::from_secs(90), stdout.read(&mut buf)).await;
     match read {
         Ok(Ok(0)) => {
             let status = child.wait().await.ok();
@@ -1562,21 +1670,38 @@ async fn start_ffmpeg(
     }
 }
 
+struct FfmpegStreamChild(Option<tokio::process::Child>);
+
+impl Drop for FfmpegStreamChild {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        let _ = child.start_kill();
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+    }
+}
+
 fn ffmpeg_stream(
     child: tokio::process::Child,
     stdout: tokio::process::ChildStdout,
     first: Vec<u8>,
 ) -> impl futures_util::Stream<Item = Result<bytes::Bytes, io::Error>> {
     stream::unfold(
-        (child, stdout, Some(first)),
+        (FfmpegStreamChild(Some(child)), stdout, Some(first)),
         |(mut child, mut stdout, first)| async move {
             if let Some(first) = first {
                 return Some((Ok(bytes::Bytes::from(first)), (child, stdout, None)));
             }
-            let mut buf = vec![0u8; 64 * 1024];
+            let mut buf = vec![0u8; 256 * 1024];
             match stdout.read(&mut buf).await {
                 Ok(0) => {
-                    let _ = child.wait().await;
+                    if let Some(inner) = child.0.as_mut() {
+                        let _ = inner.wait().await;
+                    }
+                    child.0.take();
                     None
                 }
                 Ok(n) => {
@@ -2360,22 +2485,20 @@ async fn serve_nas_bytes(
 }
 
 fn gdrive_public(paths: &StorePaths, config: &AppConfig, connected: bool, user: &str) -> Value {
-    let profile = config
-        .profiles
-        .iter()
-        .find(|p| p.source == SourceKind::GoogleDrive);
+    let profile = find_source_profile(config, SourceKind::GoogleDrive, None, false);
     let tokens = profile
+        .as_ref()
         .and_then(|p| persist::load_drive_tokens(paths).get(&p.id.to_string()).cloned())
         .unwrap_or_default();
     json!({
         "connected": connected,
         "user": user,
-        "client_id": profile.map(|p| p.drive_client_id.as_str()).unwrap_or(""),
-        "folder": profile.map(|p| p.drive_folder.as_str()).unwrap_or(""),
-        "has_client_secret": profile.map(|p| !p.drive_client_secret.is_empty()).unwrap_or(false),
+        "client_id": profile.as_ref().map(|p| p.drive_client_id.as_str()).unwrap_or(""),
+        "folder": profile.as_ref().map(|p| p.drive_folder.as_str()).unwrap_or(""),
+        "has_client_secret": profile.as_ref().map(|p| !p.drive_client_secret.is_empty()).unwrap_or(false),
         "has_access_token": !tokens.access_token.is_empty(),
         "has_refresh_token": !tokens.refresh_token.is_empty(),
-        "profile": profile.map(profile_public),
+        "profile": profile.as_ref().map(profile_public),
     })
 }
 
@@ -2410,37 +2533,334 @@ fn profile_public(profile: &ConnectionProfile) -> Value {
     })
 }
 
-async fn providers_status(State(state): State<Arc<ServerState>>) -> Json<Value> {
-    let config = persist::load_config(&state.paths);
-    let live = state.live.lock();
-    let openlist_profile = config
+fn parse_provider_source(source: &str) -> Option<SourceKind> {
+    match source {
+        "openlist" => Some(SourceKind::OpenList),
+        "google_drive" | "gdrive" => Some(SourceKind::GoogleDrive),
+        "kumoyami" | "kumo" => Some(SourceKind::KumoYami),
+        _ => None,
+    }
+}
+
+fn last_profile_id_for(config: &AppConfig, source: SourceKind) -> Option<Uuid> {
+    match source {
+        SourceKind::OpenList => config.last_profile_id,
+        SourceKind::GoogleDrive => config.last_drive_profile_id,
+        SourceKind::KumoYami => config.last_kumo_profile_id,
+    }
+}
+
+fn find_source_profile(
+    config: &AppConfig,
+    source: SourceKind,
+    profile_id: Option<&str>,
+    create_new: bool,
+) -> Option<ConnectionProfile> {
+    if create_new {
+        return None;
+    }
+    if let Some(id) = profile_id.and_then(|raw| Uuid::parse_str(raw.trim()).ok()) {
+        return config
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id && profile.source == source)
+            .cloned();
+    }
+    if let Some(id) = last_profile_id_for(config, source) {
+        if let Some(profile) = config
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id && profile.source == source)
+        {
+            return Some(profile.clone());
+        }
+    }
+    config
         .profiles
         .iter()
-        .find(|p| p.source == SourceKind::OpenList)
-        .map(profile_public);
-    Json(json!({
+        .find(|profile| profile.source == source)
+        .cloned()
+}
+
+fn stored_account_user(profile: &ConnectionProfile) -> String {
+    match &profile.auth {
+        AuthMode::Password { username, .. } if !username.trim().is_empty() => username.clone(),
+        _ => String::new(),
+    }
+}
+
+fn account_label(profile: &ConnectionProfile, active: bool, active_user: &str) -> String {
+    if active && !active_user.trim().is_empty() {
+        return active_user.to_string();
+    }
+    let stored = stored_account_user(profile);
+    if !stored.is_empty() {
+        return stored;
+    }
+    if !profile.name.trim().is_empty() {
+        return profile.name.clone();
+    }
+    if !profile.base_url.trim().is_empty() {
+        return profile.base_url.clone();
+    }
+    profile.drive_client_id.clone()
+}
+
+fn accounts_for(
+    config: &AppConfig,
+    source: SourceKind,
+    active: Option<Uuid>,
+    active_user: &str,
+    connected: bool,
+) -> Vec<Value> {
+    config
+        .profiles
+        .iter()
+        .filter(|profile| profile.source == source)
+        .map(|profile| {
+            let is_active = active == Some(profile.id);
+            let user = if is_active {
+                active_user.to_string()
+            } else {
+                stored_account_user(profile)
+            };
+            json!({
+                "id": profile.id,
+                "name": profile.name,
+                "label": account_label(profile, is_active, active_user),
+                "user": user,
+                "base_url": profile.base_url,
+                "connected": is_active && connected,
+                "active": is_active,
+            })
+        })
+        .collect()
+}
+
+fn providers_status_value(state: &ServerState) -> Value {
+    let config = persist::load_config(&state.paths);
+    let live = state.live.lock();
+    let openlist_profile = find_source_profile(&config, SourceKind::OpenList, None, false).map(|profile| profile_public(&profile));
+    let openlist_accounts = accounts_for(
+        &config,
+        SourceKind::OpenList,
+        live.openlist_profile,
+        &live.openlist_user,
+        live.openlist.is_some(),
+    );
+    let mut google_drive = gdrive_public(
+        &state.paths,
+        &config,
+        live.drive.is_some(),
+        &live.drive_user,
+    );
+    google_drive["accounts"] = json!(accounts_for(
+        &config,
+        SourceKind::GoogleDrive,
+        live.drive_profile,
+        &live.drive_user,
+        live.drive.is_some(),
+    ));
+    let mut kumoyami = kumo_public(
+        &state.paths,
+        &config,
+        live.kumo.is_some(),
+        &live.kumo_user,
+    );
+    kumoyami["accounts"] = json!(accounts_for(
+        &config,
+        SourceKind::KumoYami,
+        live.kumo_profile,
+        &live.kumo_user,
+        live.kumo.is_some(),
+    ));
+    json!({
         "openlist": {
             "connected": live.openlist.is_some(),
             "user": live.openlist_user,
             "base_url": openlist_profile.as_ref().and_then(|p| p["base_url"].as_str()).unwrap_or(""),
             "profile": openlist_profile,
+            "accounts": openlist_accounts,
         },
-        "google_drive": gdrive_public(&state.paths, &config, live.drive.is_some(), &live.drive_user),
-        "kumoyami": kumo_public(&state.paths, &config, live.kumo.is_some(), &live.kumo_user),
-    }))
+        "google_drive": google_drive,
+        "kumoyami": kumoyami,
+    })
+}
+
+async fn providers_status(State(state): State<Arc<ServerState>>) -> Json<Value> {
+    Json(providers_status_value(&state))
+}
+
+async fn activate_profile(state: &ServerState, profile: &ConnectionProfile) -> ApiResult<()> {
+    let mut config = persist::load_config(&state.paths);
+    match profile.source {
+        SourceKind::OpenList => {
+            let ready = connect_and_load_openlist(&profile.base_url, profile.auth.clone())
+                .await
+                .map_err(ApiError::bad)?;
+            config.last_profile_id = Some(profile.id);
+            persist::save_config(&state.paths, &config).map_err(|e| ApiError::bad(e.to_string()))?;
+            let mut live = state.live.lock();
+            live.openlist = Some(ready.client);
+            live.openlist_user = ready.user_label;
+            live.openlist_profile = Some(profile.id);
+        }
+        SourceKind::GoogleDrive => {
+            let tokens = persist::load_drive_tokens(&state.paths)
+                .get(&profile.id.to_string())
+                .cloned()
+                .unwrap_or_default();
+            if tokens.access_token.is_empty() && tokens.refresh_token.is_empty() {
+                return Err(ApiError::bad("Esta cuenta de Google Drive no tiene sesión"));
+            }
+            let ready = connect_and_load_drive(
+                profile,
+                tokens,
+                state.drive_endpoints(),
+                Some(state.paths.clone()),
+            )
+            .await
+            .map_err(ApiError::bad)?;
+            config.last_drive_profile_id = Some(profile.id);
+            persist::save_config(&state.paths, &config).map_err(|e| ApiError::bad(e.to_string()))?;
+            state.manager.set_active_drive_profile(Some(profile.id));
+            let mut live = state.live.lock();
+            live.drive = Some(ready.client);
+            live.drive_user = ready.user_label;
+            live.drive_profile = Some(profile.id);
+        }
+        SourceKind::KumoYami => {
+            let stored = persist::load_kumo_tokens(&state.paths)
+                .get(&profile.id.to_string())
+                .cloned()
+                .unwrap_or_default();
+            let ready = connect_and_load_kumo(profile, stored, &state.kumo_endpoints())
+                .await
+                .map_err(ApiError::bad)?;
+            config.last_kumo_profile_id = Some(profile.id);
+            persist::save_config(&state.paths, &config).map_err(|e| ApiError::bad(e.to_string()))?;
+            state.manager.set_active_kumo_profile(Some(profile.id));
+            apply_kumo_ready(state, &ready, profile.id);
+        }
+    }
+    Ok(())
+}
+
+async fn provider_account_activate(
+    State(state): State<Arc<ServerState>>,
+    Path((source, id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let kind = parse_provider_source(&source).ok_or_else(|| ApiError::bad("Proveedor desconocido"))?;
+    let profile_id = Uuid::parse_str(&id).map_err(|_| ApiError::bad("Cuenta desconocida"))?;
+    let config = persist::load_config(&state.paths);
+    let profile = config
+        .profiles
+        .iter()
+        .find(|profile| profile.id == profile_id && profile.source == kind)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("No existe esa cuenta"))?;
+    activate_profile(&state, &profile).await?;
+    Ok(Json(providers_status_value(&state)))
+}
+
+async fn provider_account_delete(
+    State(state): State<Arc<ServerState>>,
+    Path((source, id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let kind = parse_provider_source(&source).ok_or_else(|| ApiError::bad("Proveedor desconocido"))?;
+    let profile_id = Uuid::parse_str(&id).map_err(|_| ApiError::bad("Cuenta desconocida"))?;
+    let mut config = persist::load_config(&state.paths);
+    let existed = config
+        .profiles
+        .iter()
+        .any(|profile| profile.id == profile_id && profile.source == kind);
+    if !existed {
+        return Err(ApiError::not_found("No existe esa cuenta"));
+    }
+    config
+        .profiles
+        .retain(|profile| !(profile.id == profile_id && profile.source == kind));
+    match kind {
+        SourceKind::GoogleDrive => {
+            let mut tokens = persist::load_drive_tokens(&state.paths);
+            tokens.remove(&profile_id.to_string());
+            persist::save_drive_tokens(&state.paths, &tokens).map_err(|e| ApiError::bad(e.to_string()))?;
+            if config.last_drive_profile_id == Some(profile_id) {
+                config.last_drive_profile_id = config
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.source == SourceKind::GoogleDrive)
+                    .map(|profile| profile.id);
+            }
+        }
+        SourceKind::KumoYami => {
+            let _ = persist::save_kumo_token(&state.paths, &profile_id.to_string(), "");
+            if config.last_kumo_profile_id == Some(profile_id) {
+                config.last_kumo_profile_id = config
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.source == SourceKind::KumoYami)
+                    .map(|profile| profile.id);
+            }
+        }
+        SourceKind::OpenList => {
+            if config.last_profile_id == Some(profile_id) {
+                config.last_profile_id = config
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.source == SourceKind::OpenList)
+                    .map(|profile| profile.id);
+            }
+        }
+    }
+    persist::save_config(&state.paths, &config).map_err(|e| ApiError::bad(e.to_string()))?;
+    state.manager.set_profiles(config.profiles.clone());
+    let was_live = {
+        let live = state.live.lock();
+        match kind {
+            SourceKind::OpenList => live.openlist_profile == Some(profile_id),
+            SourceKind::GoogleDrive => live.drive_profile == Some(profile_id),
+            SourceKind::KumoYami => live.kumo_profile == Some(profile_id),
+        }
+    };
+    if was_live {
+        {
+            let mut live = state.live.lock();
+            match kind {
+                SourceKind::OpenList => {
+                    live.openlist = None;
+                    live.openlist_user.clear();
+                    live.openlist_profile = None;
+                }
+                SourceKind::GoogleDrive => {
+                    live.drive = None;
+                    live.drive_user.clear();
+                    live.drive_profile = None;
+                    state.manager.set_active_drive_profile(None);
+                }
+                SourceKind::KumoYami => {
+                    live.kumo = None;
+                    live.kumo_user.clear();
+                    live.kumo_profile = None;
+                    state.manager.set_active_kumo_profile(None);
+                }
+            }
+        }
+        if let Some(next) = config
+            .profiles
+            .iter()
+            .find(|profile| profile.source == kind)
+            .cloned()
+        {
+            let _ = activate_profile(&state, &next).await;
+        }
+    }
+    Ok(Json(providers_status_value(&state)))
 }
 
 fn upsert_profile(config: &mut AppConfig, profile: ConnectionProfile) {
     if let Some(existing) = config.profiles.iter_mut().find(|p| p.id == profile.id) {
         *existing = profile;
-    } else if let Some(existing) = config
-        .profiles
-        .iter_mut()
-        .find(|p| p.source == profile.source && p.name == profile.name)
-    {
-        let id = existing.id;
-        *existing = profile;
-        existing.id = id;
     } else {
         config.profiles.push(profile);
     }
@@ -2459,12 +2879,16 @@ struct ConnectBody {
     library_url: Option<String>,
     server_code: Option<String>,
     name: Option<String>,
+    profile_id: Option<String>,
+    create_new: Option<bool>,
 }
 
 #[derive(Deserialize)]
 struct DriveImportBody {
     json: Option<String>,
     folder: Option<String>,
+    profile_id: Option<String>,
+    create_new: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2473,6 +2897,8 @@ struct DriveOAuthStartBody {
     client_secret: Option<String>,
     redirect_uri: Option<String>,
     folder: Option<String>,
+    profile_id: Option<String>,
+    create_new: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2486,6 +2912,8 @@ struct KumoPatreonStartBody {
     base_url: Option<String>,
     library_url: Option<String>,
     server_code: Option<String>,
+    profile_id: Option<String>,
+    create_new: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2513,6 +2941,8 @@ struct KumoSaveBody {
     token: Option<String>,
     username: Option<String>,
     password: Option<String>,
+    profile_id: Option<String>,
+    create_new: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2527,6 +2957,8 @@ struct DriveSaveBody {
     client_id: Option<String>,
     client_secret: Option<String>,
     folder: Option<String>,
+    profile_id: Option<String>,
+    create_new: Option<bool>,
 }
 
 async fn gdrive_status(State(state): State<Arc<ServerState>>) -> Json<Value> {
@@ -2543,12 +2975,14 @@ async fn gdrive_import_json(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let (text, folder) = if content_type.starts_with("multipart/form-data") {
+    let (text, folder, profile_id, create_new) = if content_type.starts_with("multipart/form-data") {
         let mut multipart = Multipart::from_request(req, &state)
             .await
             .map_err(|e| ApiError::bad(e.to_string()))?;
         let mut text = String::new();
         let mut folder = None;
+        let mut profile_id = None;
+        let mut create_new = false;
         while let Some(field) = multipart
             .next_field()
             .await
@@ -2561,24 +2995,30 @@ async fn gdrive_import_json(
                 .map_err(|e| ApiError::bad(e.to_string()))?;
             if name == "folder" {
                 folder = Some(String::from_utf8_lossy(&bytes).to_string());
+            } else if name == "profile_id" {
+                profile_id = Some(String::from_utf8_lossy(&bytes).to_string());
+            } else if name == "create_new" {
+                create_new = String::from_utf8_lossy(&bytes).trim() == "true";
             } else if text.is_empty() {
                 text = String::from_utf8_lossy(&bytes).to_string();
             }
         }
-        (text, folder)
+        (text, folder, profile_id, create_new)
     } else {
         let bytes = axum::body::to_bytes(req.into_body(), 2 * 1024 * 1024)
             .await
             .map_err(|e| ApiError::bad(e.to_string()))?;
         let raw = String::from_utf8_lossy(&bytes).to_string();
         if let Ok(body) = serde_json::from_str::<DriveImportBody>(&raw) {
+            let profile_id = body.profile_id.clone();
+            let create_new = body.create_new.unwrap_or(false);
             if let Some(json) = body.json.filter(|s| !s.trim().is_empty()) {
-                (json, body.folder)
+                (json, body.folder, profile_id, create_new)
             } else {
-                (raw, body.folder)
+                (raw, body.folder, profile_id, create_new)
             }
         } else {
-            (raw, None)
+            (raw, None, None, false)
         }
     };
     if text.trim().is_empty() {
@@ -2588,17 +3028,18 @@ async fn gdrive_import_json(
     if let Some(folder) = folder.filter(|s| !s.trim().is_empty()) {
         imported.folder = folder;
     }
-    save_imported_drive(&state, imported).await?;
+    save_imported_drive(&state, imported, profile_id.as_deref(), create_new).await?;
     Ok(Json(gdrive_status_value(&state)))
 }
 
-async fn save_imported_drive(state: &ServerState, imported: ImportedDriveAuth) -> ApiResult<()> {
+async fn save_imported_drive(
+    state: &ServerState,
+    imported: ImportedDriveAuth,
+    profile_id: Option<&str>,
+    create_new: bool,
+) -> ApiResult<()> {
     let mut config = persist::load_config(&state.paths);
-    let existing = config
-        .profiles
-        .iter()
-        .find(|p| p.source == SourceKind::GoogleDrive)
-        .cloned();
+    let existing = find_source_profile(&config, SourceKind::GoogleDrive, profile_id, create_new);
     let client_secret = if imported.client_secret.is_empty() {
         existing
             .as_ref()
@@ -2677,14 +3118,15 @@ async fn gdrive_oauth_start(
     State(state): State<Arc<ServerState>>,
     Json(body): Json<DriveOAuthStartBody>,
 ) -> ApiResult<Json<Value>> {
-    save_drive_fields(&state, body.client_id, body.client_secret, body.folder)?;
-    let config = persist::load_config(&state.paths);
-    let profile = config
-        .profiles
-        .iter()
-        .find(|p| p.source == SourceKind::GoogleDrive)
-        .cloned()
-        .ok_or_else(|| ApiError::bad("Importa o guarda el Client ID de Google Drive"))?;
+    let profile = save_drive_fields(
+        &state,
+        body.client_id,
+        body.client_secret,
+        body.folder,
+        body.profile_id.as_deref(),
+        body.create_new.unwrap_or(false),
+    )?
+    .ok_or_else(|| ApiError::bad("Importa o guarda el Client ID de Google Drive"))?;
     if profile.drive_client_id.trim().is_empty() {
         return Err(ApiError::bad("Falta el Client ID de Google Drive"));
     }
@@ -2788,11 +3230,7 @@ async fn finish_drive_oauth(
         return Err(ApiError::bad("El estado OAuth no coincide"));
     }
     let config = persist::load_config(&state.paths);
-    let profile = config
-        .profiles
-        .iter()
-        .find(|p| p.source == SourceKind::GoogleDrive)
-        .cloned()
+    let profile = find_source_profile(&config, SourceKind::GoogleDrive, None, false)
         .ok_or_else(|| ApiError::bad("No hay perfil de Google Drive"))?;
     let endpoints = state.drive_endpoints();
     let cfg = OAuthClientConfig {
@@ -2828,14 +3266,15 @@ async fn gdrive_test(
     State(state): State<Arc<ServerState>>,
     Json(body): Json<DriveSaveBody>,
 ) -> ApiResult<Json<Value>> {
-    save_drive_fields(&state, body.client_id, body.client_secret, body.folder)?;
-    let config = persist::load_config(&state.paths);
-    let profile = config
-        .profiles
-        .iter()
-        .find(|p| p.source == SourceKind::GoogleDrive)
-        .cloned()
-        .ok_or_else(|| ApiError::bad("No hay credenciales de Google Drive"))?;
+    let profile = save_drive_fields(
+        &state,
+        body.client_id,
+        body.client_secret,
+        body.folder,
+        body.profile_id.as_deref(),
+        body.create_new.unwrap_or(false),
+    )?
+    .ok_or_else(|| ApiError::bad("No hay credenciales de Google Drive"))?;
     let tokens = persist::load_drive_tokens(&state.paths)
         .get(&profile.id.to_string())
         .cloned()
@@ -2864,10 +3303,11 @@ async fn gdrive_test(
 
 async fn gdrive_disconnect(State(state): State<Arc<ServerState>>) -> ApiResult<Json<Value>> {
     let mut config = persist::load_config(&state.paths);
+    let target = find_source_profile(&config, SourceKind::GoogleDrive, None, false).map(|profile| profile.id);
     if let Some(profile) = config
         .profiles
         .iter_mut()
-        .find(|p| p.source == SourceKind::GoogleDrive)
+        .find(|p| Some(p.id) == target)
     {
         let key = profile.id.to_string();
         profile.drive_client_id.clear();
@@ -2896,13 +3336,11 @@ fn save_drive_fields(
     client_id: Option<String>,
     client_secret: Option<String>,
     folder: Option<String>,
-) -> ApiResult<()> {
+    profile_id: Option<&str>,
+    create_new: bool,
+) -> ApiResult<Option<ConnectionProfile>> {
     let mut config = persist::load_config(&state.paths);
-    let existing = config
-        .profiles
-        .iter()
-        .find(|p| p.source == SourceKind::GoogleDrive)
-        .cloned();
+    let existing = find_source_profile(&config, SourceKind::GoogleDrive, profile_id, create_new);
     let id = client_id
         .filter(|s| !s.trim().is_empty())
         .or_else(|| existing.as_ref().map(|p| p.drive_client_id.clone()))
@@ -2912,7 +3350,7 @@ fn save_drive_fields(
         .or_else(|| existing.as_ref().map(|p| p.drive_client_secret.clone()))
         .unwrap_or_default();
     if id.is_empty() && existing.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     let mut profile = ConnectionProfile::new_drive(
         existing
@@ -2931,10 +3369,11 @@ fn save_drive_fields(
         profile.drive_folder = folder.trim().to_string();
     }
     config.last_drive_profile_id = Some(profile.id);
+    let saved = profile.clone();
     upsert_profile(&mut config, profile);
     persist::save_config(&state.paths, &config).map_err(|e| ApiError::bad(e.to_string()))?;
     state.manager.set_profiles(config.profiles.clone());
-    Ok(())
+    Ok(Some(saved))
 }
 
 fn choose_drive_redirect(state: &ServerState, requested: Option<&str>, stored: &[String]) -> String {
@@ -2967,11 +3406,7 @@ async fn ensure_drive(state: &ServerState) -> ApiResult<DriveClient> {
         return Ok(client);
     }
     let config = persist::load_config(&state.paths);
-    let profile = config
-        .profiles
-        .iter()
-        .find(|p| p.source == SourceKind::GoogleDrive)
-        .cloned()
+    let profile = find_source_profile(&config, SourceKind::GoogleDrive, None, false)
         .ok_or_else(|| ApiError::bad("Google Drive no está conectado"))?;
     let tokens = persist::load_drive_tokens(&state.paths)
         .get(&profile.id.to_string())
@@ -3021,16 +3456,16 @@ async fn connect_openlist(state: &ServerState, body: ConnectBody) -> ApiResult<J
         live.openlist_profile = None;
         return Ok(Json(json!({ "ok": true })));
     }
+    let existing = find_source_profile(
+        &config,
+        SourceKind::OpenList,
+        body.profile_id.as_deref(),
+        body.create_new.unwrap_or(false),
+    );
     let url = body
         .base_url
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            config
-                .profiles
-                .iter()
-                .find(|p| p.source == SourceKind::OpenList)
-                .map(|p| p.base_url.clone())
-        })
+        .or_else(|| existing.as_ref().map(|profile| profile.base_url.clone()))
         .ok_or_else(|| ApiError::bad("Falta la URL de OpenList"))?;
     let username = body.username.unwrap_or_default();
     let password = body.password.unwrap_or_default();
@@ -3051,13 +3486,15 @@ async fn connect_openlist(state: &ServerState, body: ConnectBody) -> ApiResult<J
     let ready = connect_and_load_openlist(&url, auth.clone())
         .await
         .map_err(ApiError::bad)?;
-    let mut profile =
-        ConnectionProfile::new(body.name.unwrap_or_else(|| "OpenList".into()), url, auth);
-    if let Some(existing) = config
-        .profiles
-        .iter()
-        .find(|p| p.source == SourceKind::OpenList)
-    {
+    let mut profile = ConnectionProfile::new(
+        body.name
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| existing.as_ref().map(|profile| profile.name.clone()))
+            .unwrap_or_else(|| "OpenList".into()),
+        url,
+        auth,
+    );
+    if let Some(existing) = existing {
         profile.id = existing.id;
     }
     config.last_profile_id = Some(profile.id);
@@ -3076,11 +3513,12 @@ async fn connect_openlist(state: &ServerState, body: ConnectBody) -> ApiResult<J
 
 async fn connect_drive(state: &ServerState, body: ConnectBody) -> ApiResult<Json<Value>> {
     let mut config = persist::load_config(&state.paths);
-    let existing = config
-        .profiles
-        .iter()
-        .find(|p| p.source == SourceKind::GoogleDrive)
-        .cloned();
+    let existing = find_source_profile(
+        &config,
+        SourceKind::GoogleDrive,
+        body.profile_id.as_deref(),
+        body.create_new.unwrap_or(false),
+    );
     let client_id = body
         .client_id
         .filter(|s| !s.trim().is_empty())
@@ -3092,7 +3530,10 @@ async fn connect_drive(state: &ServerState, body: ConnectBody) -> ApiResult<Json
         .or_else(|| existing.as_ref().map(|p| p.drive_client_secret.clone()))
         .unwrap_or_default();
     let mut profile = ConnectionProfile::new_drive(
-        body.name.unwrap_or_else(|| "Google Drive".into()),
+        body.name
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| existing.as_ref().map(|profile| profile.name.clone()))
+            .unwrap_or_else(|| "Google Drive".into()),
         client_id,
         client_secret,
     );
@@ -3139,11 +3580,12 @@ async fn connect_drive(state: &ServerState, body: ConnectBody) -> ApiResult<Json
 
 async fn connect_kumo(state: &ServerState, body: ConnectBody) -> ApiResult<Json<Value>> {
     let mut config = persist::load_config(&state.paths);
-    let existing = config
-        .profiles
-        .iter()
-        .find(|p| p.source == SourceKind::KumoYami)
-        .cloned();
+    let existing = find_source_profile(
+        &config,
+        SourceKind::KumoYami,
+        body.profile_id.as_deref(),
+        body.create_new.unwrap_or(false),
+    );
     let url = body
         .base_url
         .filter(|s| !s.trim().is_empty())
@@ -3169,7 +3611,10 @@ async fn connect_kumo(state: &ServerState, body: ConnectBody) -> ApiResult<Json<
             .unwrap_or(AuthMode::Guest)
     };
     let mut profile = ConnectionProfile::new_kumo(
-        body.name.unwrap_or_else(|| "KumoYami".into()),
+        body.name
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| existing.as_ref().map(|profile| profile.name.clone()))
+            .unwrap_or_else(|| "KumoYami".into()),
         url,
         body.library_url.unwrap_or_default(),
         body.server_code.unwrap_or_default(),
@@ -3214,12 +3659,10 @@ fn kumo_public(
     connected: bool,
     user: &str,
 ) -> Value {
-    let profile = config
-        .profiles
-        .iter()
-        .find(|p| p.source == SourceKind::KumoYami);
+    let profile = find_source_profile(config, SourceKind::KumoYami, None, false);
     let tokens = persist::load_kumo_tokens(paths);
     let has_token = profile
+        .as_ref()
         .map(|p| {
             tokens
                 .get(&p.id.to_string())
@@ -3231,11 +3674,11 @@ fn kumo_public(
     json!({
         "connected": connected,
         "user": user,
-        "base_url": profile.map(|p| p.base_url.as_str()).unwrap_or(""),
-        "library_url": profile.map(|p| p.kumo_library_url.as_str()).unwrap_or(""),
-        "server_code": profile.map(|p| p.kumo_server_code.as_str()).unwrap_or(""),
+        "base_url": profile.as_ref().map(|p| p.base_url.as_str()).unwrap_or(""),
+        "library_url": profile.as_ref().map(|p| p.kumo_library_url.as_str()).unwrap_or(""),
+        "server_code": profile.as_ref().map(|p| p.kumo_server_code.as_str()).unwrap_or(""),
         "has_token": has_token,
-        "profile": profile.map(profile_public),
+        "profile": profile.as_ref().map(profile_public),
     })
 }
 
@@ -3266,13 +3709,11 @@ async fn save_kumo_fields(
     base_url: Option<String>,
     library_url: Option<String>,
     server_code: Option<String>,
+    profile_id: Option<&str>,
+    create_new: bool,
 ) -> ApiResult<ConnectionProfile> {
     let mut config = persist::load_config(&state.paths);
-    let existing = config
-        .profiles
-        .iter()
-        .find(|p| p.source == SourceKind::KumoYami)
-        .cloned();
+    let existing = find_source_profile(&config, SourceKind::KumoYami, profile_id, create_new);
     let mut url = base_url
         .filter(|s| !s.trim().is_empty())
         .or_else(|| existing.as_ref().map(|p| p.base_url.clone()))
@@ -3356,6 +3797,8 @@ async fn kumo_resolve(
             resolved.library_url.clone()
         }),
         Some(code),
+        body.profile_id.as_deref(),
+        body.create_new.unwrap_or(false),
     )
     .await?;
     Ok(Json(json!({
@@ -3375,6 +3818,8 @@ async fn kumo_patreon_start(
         body.base_url,
         body.library_url,
         body.server_code,
+        body.profile_id.as_deref(),
+        body.create_new.unwrap_or(false),
     )
     .await?;
     let client = KumoClient::new(&profile.base_url, &profile.kumo_library_url, "")
@@ -3634,11 +4079,7 @@ async fn finish_kumo_token(state: &ServerState, token: &str) -> ApiResult<()> {
         return Err(ApiError::bad("Falta el token de KumoYami"));
     }
     let config = persist::load_config(&state.paths);
-    let mut profile = config
-        .profiles
-        .iter()
-        .find(|p| p.source == SourceKind::KumoYami)
-        .cloned()
+    let mut profile = find_source_profile(&config, SourceKind::KumoYami, None, false)
         .ok_or_else(|| ApiError::bad("Guarda primero la URL de KumoYami"))?;
     persist::save_kumo_token(&state.paths, &profile.id.to_string(), token)
         .map_err(|e| ApiError::bad(e.to_string()))?;
@@ -3678,6 +4119,8 @@ async fn kumo_test(
             body.base_url.clone(),
             body.library_url.clone(),
             body.server_code.clone(),
+            body.profile_id.as_deref(),
+            body.create_new.unwrap_or(false),
         )
         .await?;
     }
@@ -3703,6 +4146,8 @@ async fn kumo_test(
                 library_url: body.library_url,
                 server_code: body.server_code,
                 name: None,
+                profile_id: body.profile_id,
+                create_new: body.create_new,
             },
         )
         .await?;
@@ -3719,10 +4164,11 @@ async fn kumo_test(
 
 async fn kumo_disconnect(State(state): State<Arc<ServerState>>) -> ApiResult<Json<Value>> {
     let mut config = persist::load_config(&state.paths);
+    let target = find_source_profile(&config, SourceKind::KumoYami, None, false).map(|profile| profile.id);
     if let Some(profile) = config
         .profiles
         .iter_mut()
-        .find(|p| p.source == SourceKind::KumoYami)
+        .find(|p| Some(p.id) == target)
     {
         let key = profile.id.to_string();
         profile.auth = AuthMode::Guest;
@@ -3747,11 +4193,7 @@ async fn ensure_kumo(state: &ServerState) -> ApiResult<KumoClient> {
         return Ok(client);
     }
     let config = persist::load_config(&state.paths);
-    let profile = config
-        .profiles
-        .iter()
-        .find(|p| p.source == SourceKind::KumoYami)
-        .cloned()
+    let profile = find_source_profile(&config, SourceKind::KumoYami, None, false)
         .ok_or_else(|| ApiError::bad("KumoYami no está conectado"))?;
     let stored = persist::load_kumo_tokens(&state.paths)
         .get(&profile.id.to_string())
@@ -4464,12 +4906,8 @@ async fn passwords_delete(
 
 async fn auto_connect(state: &ServerState) {
     let config = persist::load_config(&state.paths);
-    if let Some(profile) = config
-        .profiles
-        .iter()
-        .find(|p| p.source == SourceKind::OpenList)
-        .cloned()
-    {
+    if let Some(profile) = find_source_profile(&config, SourceKind::OpenList, None, false) {
+
         if let Ok(ready) = connect_and_load_openlist(&profile.base_url, profile.auth.clone()).await
         {
             let mut live = state.live.lock();
@@ -4478,12 +4916,8 @@ async fn auto_connect(state: &ServerState) {
             live.openlist_profile = Some(profile.id);
         }
     }
-    if let Some(profile) = config
-        .profiles
-        .iter()
-        .find(|p| p.source == SourceKind::GoogleDrive)
-        .cloned()
-    {
+    if let Some(profile) = find_source_profile(&config, SourceKind::GoogleDrive, None, false) {
+
         let tokens = persist::load_drive_tokens(&state.paths)
             .get(&profile.id.to_string())
             .cloned()
@@ -4504,12 +4938,7 @@ async fn auto_connect(state: &ServerState) {
             }
         }
     }
-    if let Some(profile) = config
-        .profiles
-        .iter()
-        .find(|p| p.source == SourceKind::KumoYami)
-        .cloned()
-    {
+    if let Some(profile) = find_source_profile(&config, SourceKind::KumoYami, None, false) {
         let stored = persist::load_kumo_tokens(&state.paths)
             .get(&profile.id.to_string())
             .cloned()

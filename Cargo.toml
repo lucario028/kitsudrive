@@ -39,6 +39,7 @@ libc = "0.2"
 anyhow = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 sha2 = "0.10"
+flate2 = "1"
 base64 = "0.22"
 rand = "0.8"
 axum = { version = "0.7", features = ["macros", "multipart"] }

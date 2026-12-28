@@ -51,13 +51,13 @@ def main():
         page.evaluate("() => document.getElementById('player-video').focus()")
         paused_before = page.evaluate("() => document.getElementById('player-video').paused")
         page.keyboard.press("Enter")
-        page.wait_for_timeout(200)
+        page.wait_for_function(
+            "() => !document.getElementById('player-stage').classList.contains('hud-hidden')"
+        )
         paused_after = page.evaluate("() => document.getElementById('player-video').paused")
-        assert paused_after != paused_before, "HUD oculto: Enter debe alternar pausa/play"
-
-        if paused_after:
-            page.evaluate("() => document.getElementById('player-video').play()")
-            page.wait_for_function("() => !document.getElementById('player-video').paused")
+        focused = page.evaluate("() => document.activeElement && document.activeElement.id")
+        assert paused_after == paused_before, "HUD oculto: Enter debe mostrar el HUD sin alternar pausa"
+        assert focused == "player-toggle", "HUD oculto: Enter debe enfocar un botón visible"
 
         page.evaluate("() => showPlayerHud(true)")
         page.locator("#player-subs-btn").focus()

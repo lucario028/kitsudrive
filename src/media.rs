@@ -351,19 +351,50 @@ pub fn resolve_external_subtitle(video: &Path, file: &str) -> Result<PathBuf, St
 }
 
 pub fn audio_codec_for(tracks: &MediaTracks, audio_index: usize) -> Result<String, String> {
+    audio_codec_profile_for(tracks, audio_index).map(|(codec, _)| codec)
+}
+
+pub fn audio_codec_profile_for(
+    tracks: &MediaTracks,
+    audio_index: usize,
+) -> Result<(String, String), String> {
     tracks
         .audio_tracks
         .iter()
         .find(|track| track.index == audio_index)
-        .map(|track| track.codec.clone())
+        .map(|track| (track.codec.clone(), track.profile.clone()))
         .ok_or_else(|| "Esa pista de audio no existe".to_string())
 }
 
 pub fn browser_audio_copy(codec: &str) -> bool {
-    matches!(
-        codec.to_ascii_lowercase().as_str(),
-        "aac" | "mp3" | "opus" | "vorbis"
-    )
+    browser_audio_copy_profile(codec, "")
+}
+
+/// AAC-LC, MP3, Opus y Vorbis se pueden copiar al MP4 fragmentado.
+/// HE-AAC / HE-AACv2 y otros perfiles AAC se recodifican a AAC-LC: el Chromium
+/// de webOS puede arrancar y detenerse al terminar el primer fragmento.
+pub fn browser_audio_copy_profile(codec: &str, profile: &str) -> bool {
+    match codec.trim().to_ascii_lowercase().as_str() {
+        "aac" => aac_profile_is_lc(profile),
+        "mp3" | "opus" | "vorbis" => true,
+        _ => false,
+    }
+}
+
+fn aac_profile_is_lc(profile: &str) -> bool {
+    let profile = profile.trim().to_ascii_lowercase();
+    if profile.is_empty() || profile == "unknown" || profile == "lc" {
+        return true;
+    }
+    if profile.contains("he-aac")
+        || profile.contains("he aac")
+        || profile.contains("heaac")
+        || profile == "he"
+        || profile.contains("sbr")
+    {
+        return false;
+    }
+    profile.contains("lc")
 }
 
 pub fn vaapi_available() -> bool {
@@ -384,7 +415,13 @@ pub fn is_h264_codec(codec: &str) -> bool {
     )
 }
 
-pub fn remux_args(path: &Path, audio_index: usize, audio_codec: &str, start: f64) -> Vec<String> {
+pub fn remux_args(
+    path: &Path,
+    audio_index: usize,
+    audio_codec: &str,
+    audio_profile: &str,
+    start: f64,
+) -> Vec<String> {
     let mut args = ffmpeg_stream_prefix();
     if start > 0.0 {
         args.push("-ss".into());
@@ -402,12 +439,14 @@ pub fn remux_args(path: &Path, audio_index: usize, audio_codec: &str, start: f64
         "-sn".into(),
         "-dn".into(),
     ]);
-    if browser_audio_copy(audio_codec) {
+    if browser_audio_copy_profile(audio_codec, audio_profile) {
         args.extend(["-c:a".into(), "copy".into()]);
     } else {
         args.extend([
             "-c:a".into(),
             "aac".into(),
+            "-profile:a".into(),
+            "aac_low".into(),
             "-ac".into(),
             "2".into(),
             "-b:a".into(),
@@ -718,6 +757,8 @@ fn ffmpeg_stream_prefix() -> Vec<String> {
         "error".into(),
         "-fflags".into(),
         "+genpts+discardcorrupt".into(),
+        "-thread_queue_size".into(),
+        "1024".into(),
     ]
 }
 
@@ -831,6 +872,10 @@ fn mp4_pipe_args() -> Vec<String> {
         "make_zero".into(),
         "-max_muxing_queue_size".into(),
         "4096".into(),
+        "-max_interleave_delta".into(),
+        "0".into(),
+        "-flush_packets".into(),
+        "1".into(),
         "-f".into(),
         "mp4".into(),
         "-movflags".into(),
@@ -1444,7 +1489,7 @@ mod tests {
     #[test]
     fn remux_copia_aac_y_convierte_ac3() {
         let path = Path::new("/nas/peli.mkv");
-        let copy = remux_args(path, 1, "aac", 12.5);
+        let copy = remux_args(path, 1, "aac", "LC", 12.5);
         assert!(copy.windows(2).any(|w| w == ["-c:v", "copy"]));
         assert!(copy.windows(2).any(|w| w == ["-c:a", "copy"]));
         assert!(copy.iter().any(|arg| arg == "0:a:1"));
@@ -1454,9 +1499,21 @@ mod tests {
         assert!(copy.iter().any(|arg| arg == "+genpts+discardcorrupt"));
         assert!(copy.windows(2).any(|w| w == ["-max_muxing_queue_size", "4096"]));
         assert!(copy.windows(2).any(|w| w == ["-avoid_negative_ts", "make_zero"]));
-        let ac3 = remux_args(path, 0, "ac3", 0.0);
+        assert!(copy.windows(2).any(|w| w == ["-flush_packets", "1"]));
+        assert!(copy.windows(2).any(|w| w == ["-max_interleave_delta", "0"]));
+        let ac3 = remux_args(path, 0, "ac3", "", 0.0);
         assert!(ac3.windows(2).any(|w| w == ["-c:a", "aac"]));
         assert!(!ac3.iter().any(|arg| arg == "-ss"));
+        let he = remux_args(path, 0, "aac", "HE-AAC", 0.0);
+        assert!(he.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(he.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(he.windows(2).any(|w| w == ["-profile:a", "aac_low"]));
+        assert!(!he.windows(2).any(|w| w == ["-c:a", "copy"]));
+        let hev2 = remux_args(path, 0, "aac", "HE-AACv2", 0.0);
+        assert!(hev2.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(!browser_audio_copy_profile("aac", "HE-AAC"));
+        assert!(browser_audio_copy_profile("aac", "LC"));
+        assert!(browser_audio_copy("aac"));
     }
 
     #[test]
