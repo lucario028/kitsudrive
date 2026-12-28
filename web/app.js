@@ -191,7 +191,7 @@ function setTab(tab, fromHistory) {
   state.tab = tab;
   document.querySelectorAll(".tab").forEach((el) => el.classList.toggle("active", el.id === `tab-${tab}`));
   document.querySelectorAll(".nav-btn").forEach((el) => el.classList.toggle("active", el.dataset.tab === tab));
-  const titles = { nas: "Archivos", drives: "Cloud", colas: "Descargas", actividad: "Actividad", extracciones: "Actividad", ajustes: "Ajustes" };
+  const titles = { nas: "Archivos", historial: "Historial", drives: "Cloud", colas: "Descargas", actividad: "Actividad", extracciones: "Actividad", ajustes: "Ajustes" };
   if ($("top-title")) $("top-title").textContent = titles[tab] || "kitsuDrive";
   $("view-toggle").classList.add("hidden");
   $("sort-toggle").classList.toggle("hidden", tab !== "nas" || !state.nasPath);
@@ -200,6 +200,11 @@ function setTab(tab, fromHistory) {
   if ($("cloud-link-btn")) $("cloud-link-btn").classList.toggle("hidden", !cloudBrowse);
   render();
   sendPresenceHeartbeat();
+  if (tab === "historial") {
+    refreshUserHistory().then(() => {
+      if (state.tab === "historial") renderHistorial();
+    }).catch(() => {});
+  }
   if (!fromHistory) pushAppHistory({ tab, path: state.nasPath || "" });
 }
 
@@ -613,6 +618,7 @@ function render() {
   if (state.tab === "colas") renderQueues();
   if (state.tab === "drives") renderDrives();
   if (state.tab === "nas") renderNas();
+  if (state.tab === "historial") renderHistorial();
   if (state.tab === "actividad" || state.tab === "extracciones") renderActividad();
   if (state.tab === "ajustes") {
     renderSettings();
@@ -1244,7 +1250,6 @@ function renderNas() {
       };
     });
     renderRailDrives();
-    renderNasHistory();
     return;
   }
   const offline = nasIsOffline();
@@ -7024,6 +7029,7 @@ async function startUserSession() {
   state.userProfiles = again.users || [];
   startPresenceLoop();
   if (state.tab === "nas") renderNas();
+  if (state.tab === "historial") renderHistorial();
   if (state.tab === "ajustes") renderSettings();
 }
 
@@ -7063,6 +7069,7 @@ async function switchUserProfile(id) {
     state.userProfiles = listed.users || [];
     toast(`Ahora usas ${state.userProfile.name}`);
     if (state.tab === "nas") renderNas();
+    if (state.tab === "historial") renderHistorial();
     if (state.tab === "ajustes") renderSettings();
     sendPresenceHeartbeat();
   } catch (err) {
@@ -7165,36 +7172,128 @@ function lastPlaybackMark() {
   return marks.find((item) => item.path === full) || marks.find((item) => item.file_name === last.last_file && (!last.path || item.path.startsWith(`${last.path}/`))) || null;
 }
 
-function renderNasHistory() {
-  const root = $("tab-nas");
-  if (!root || state.nasPath) return;
+function historyPathParts(path) {
+  return String(path || "").split("/").filter(Boolean);
+}
+
+function historyDriveName(path, fallback) {
+  const driveId = historyPathParts(path)[0] || "";
+  return fallback || driveLabel(driveId) || driveId;
+}
+
+function historyFolderSubtitle(path) {
+  const parts = historyPathParts(path);
+  const rest = parts.slice(1).join(" / ");
+  return rest || "Raíz del disco";
+}
+
+function historyFolderTitle(item) {
+  const parts = historyPathParts(item.path);
+  const drive = historyDriveName(item.path, item.drive_label || item.drive_id);
+  if (parts.length <= 1) return drive;
+  const folder = item.folder_name || parts[parts.length - 1] || drive;
+  return folder === drive ? drive : folder;
+}
+
+function continueCardCopy(last) {
+  const drive = historyDriveName(last.path);
+  const parts = historyPathParts(last.path);
+  const folderLine = parts.length <= 1 ? "Raíz del disco" : parts.slice(1).join(" / ");
+  if (last.last_file) {
+    return {
+      title: last.last_file,
+      subtitle: `${drive} · ${folderLine}`,
+    };
+  }
+  return {
+    title: drive || parts[parts.length - 1] || last.path,
+    subtitle: folderLine,
+  };
+}
+
+function recentHistoryItems() {
   const history = state.userHistory || {};
-  const folders = history.folders || [];
+  const folders = (history.folders || []).map((item) => ({
+    kind: "folder",
+    path: item.path,
+    title: historyFolderTitle(item),
+    subtitle: `${historyFolderSubtitle(item.path)} · ${relativeVisit(item.last_visited_at)}`,
+    badge: item.drive_label || item.drive_id,
+    at: item.last_visited_at || 0,
+    removePath: item.path,
+  }));
+  const videos = (history.playback || []).map((item) => {
+    const parent = historyPathParts(item.path).slice(0, -1).join("/");
+    const mark = item.position_sec > 5
+      ? `Reanudar ${formatPlayerTime(item.position_sec)}${item.duration_sec ? ` / ${formatPlayerTime(item.duration_sec)}` : ""}`
+      : relativeVisit(item.updated_at);
+    return {
+      kind: "video",
+      path: parent || item.path,
+      file: item.file_name,
+      fullPath: item.path,
+      title: item.file_name || item.path,
+      subtitle: `${historyDriveName(parent || item.path)} · ${historyFolderSubtitle(parent || item.path)} · ${mark}`,
+      badge: "Video",
+      at: item.updated_at || 0,
+      removePath: parent,
+    };
+  });
+  return [...folders, ...videos].sort((a, b) => (b.at || 0) - (a.at || 0));
+}
+
+function renderHistorial() {
+  const root = $("tab-historial");
+  if (!root) return;
+  const history = state.userHistory || {};
   const last = history.last_location || {};
   const lastMark = lastPlaybackMark();
-  const open = state.historyOpen !== false;
-  const visible = state.historyShowAll ? folders : folders.slice(0, 8);
-  const panel = document.createElement("section");
-  panel.className = "history-panel";
-  panel.id = "nas-history";
+  const items = recentHistoryItems();
+  const visible = state.historyShowAll ? items : items.slice(0, 12);
+  const profileName = (state.userProfile && state.userProfile.name) || "Perfil";
+  const copy = last.path ? continueCardCopy(last) : null;
   const continueHtml = last.path ? `<button type="button" class="continue-card" id="history-continue">
       <strong>Continuar donde te quedaste</strong>
-      <span>${esc(last.last_file || last.path.split("/").filter(Boolean).pop() || last.path)}</span>
-      ${lastMark && lastMark.position_sec > 5 ? `<div class="resume-bar"><span style="width:${lastMark.duration_sec ? Math.min(100, (lastMark.position_sec / lastMark.duration_sec) * 100) : 8}%"></span></div><span class="muted">${esc(formatPlayerTime(lastMark.position_sec))}${lastMark.duration_sec ? ` / ${esc(formatPlayerTime(lastMark.duration_sec))}` : ""}</span>` : `<span class="muted">${esc(last.path)}</span>`}
-    </button>` : "";
-  panel.innerHTML = `<div class="history-head"><h2>Historial</h2><div class="row"><button type="button" class="btn small ghost" id="history-toggle">${open ? "Ocultar" : "Mostrar"}</button>${folders.length || last.path ? `<button type="button" class="btn small ghost" id="history-clear">Borrar historial</button>` : ""}</div></div>
-    ${open ? `${continueHtml}${visible.map((item) => `<div class="history-row"><button type="button" class="history-item" data-history-path="${esc(item.path)}"><span class="history-badge">${esc(item.drive_label || item.drive_id)}</span> <strong>${esc(item.folder_name || item.path)}</strong><div class="muted">${esc(relativeVisit(item.last_visited_at))}</div></button><button type="button" class="icon-btn" data-history-remove="${esc(item.path)}" aria-label="Quitar ${esc(item.folder_name || item.path)}"><span class="material-symbols-rounded">close</span></button></div>`).join("") || `<div class="muted">Todavía no hay carpetas en este perfil.</div>`}${folders.length > 8 ? `<button type="button" class="btn small ghost" id="history-more">${state.historyShowAll ? "Ver menos" : "Ver más"}</button>` : ""}` : continueHtml}`;
-  root.appendChild(panel);
-  if ($("history-toggle")) $("history-toggle").onclick = () => { state.historyOpen = !open; renderNas(); };
+      <span>${esc(copy.title)}</span>
+      ${lastMark && lastMark.position_sec > 5 ? `<div class="resume-bar"><span style="width:${lastMark.duration_sec ? Math.min(100, (lastMark.position_sec / lastMark.duration_sec) * 100) : 8}%"></span></div><span class="muted">${esc(copy.subtitle)} · ${esc(formatPlayerTime(lastMark.position_sec))}${lastMark.duration_sec ? ` / ${esc(formatPlayerTime(lastMark.duration_sec))}` : ""}</span>` : `<span class="muted">${esc(copy.subtitle)}</span>`}
+    </button>` : `<div class="muted">Todavía no hay un punto para continuar en este perfil.</div>`;
+  root.innerHTML = `<section class="history-panel" id="historial-panel">
+    <div class="history-profile card">
+      <div>
+        <div class="muted">Historial de</div>
+        <strong>${esc(profileName)}</strong>
+      </div>
+      <label>Cambiar de perfil
+        <select class="field" id="history-profile-switch">${((state.userProfiles || []).map((user) => `<option value="${esc(user.id)}" ${state.userProfile && state.userProfile.id === user.id ? "selected" : ""}>${esc(user.name)}</option>`).join(""))}</select>
+      </label>
+      <button type="button" class="btn small ghost" id="history-profile-settings">Gestionar perfiles</button>
+    </div>
+    <div class="history-head"><h2>Continuar</h2>${items.length || last.path ? `<button type="button" class="btn small ghost" id="history-clear">Borrar historial</button>` : ""}</div>
+    ${continueHtml}
+    <div class="history-head"><h2>Carpetas y videos recientes</h2></div>
+    ${visible.map((item) => `<div class="history-row"><button type="button" class="history-item" data-history-kind="${esc(item.kind)}" data-history-path="${esc(item.path)}" data-history-file="${esc(item.fullPath || "")}" data-history-name="${esc(item.file || "")}">${item.badge && item.badge !== item.title ? `<span class="history-badge">${esc(item.badge)}</span> ` : ""}<strong>${esc(item.title)}</strong><div class="muted">${esc(item.subtitle)}</div></button>${item.removePath ? `<button type="button" class="icon-btn" data-history-remove="${esc(item.removePath)}" aria-label="Quitar ${esc(item.title)}"><span class="material-symbols-rounded">close</span></button>` : ""}</div>`).join("") || `<div class="muted">Todavía no hay carpetas ni videos en este perfil.</div>`}
+    ${items.length > 12 ? `<button type="button" class="btn small ghost" id="history-more">${state.historyShowAll ? "Ver menos" : "Ver más"}</button>` : ""}
+  </section>`;
   if ($("history-clear")) $("history-clear").onclick = () => clearUserHistory();
   if ($("history-continue")) $("history-continue").onclick = () => continueWhereLeftOff();
-  if ($("history-more")) $("history-more").onclick = () => { state.historyShowAll = !state.historyShowAll; renderNas(); };
-  panel.querySelectorAll("[data-history-path]").forEach((btn) => { btn.onclick = () => openNas(btn.dataset.historyPath); });
-  panel.querySelectorAll("[data-history-remove]").forEach((btn) => {
+  if ($("history-more")) $("history-more").onclick = () => { state.historyShowAll = !state.historyShowAll; renderHistorial(); };
+  if ($("history-profile-switch")) $("history-profile-switch").onchange = (ev) => switchUserProfile(ev.target.value);
+  if ($("history-profile-settings")) $("history-profile-settings").onclick = () => setTab("ajustes");
+  root.querySelectorAll("[data-history-path]").forEach((btn) => {
+    btn.onclick = async () => {
+      if (btn.dataset.historyKind === "video" && btn.dataset.historyFile) {
+        await openNas(btn.dataset.historyPath);
+        playMedia(btn.dataset.historyFile, btn.dataset.historyName || btn.dataset.historyFile.split("/").pop());
+        return;
+      }
+      openNas(btn.dataset.historyPath);
+    };
+  });
+  root.querySelectorAll("[data-history-remove]").forEach((btn) => {
     btn.onclick = async () => {
       await api(`/api/v1/users/${encodeURIComponent(state.userProfile.id)}/history/folder?path=${encodeURIComponent(btn.dataset.historyRemove)}`, { method: "DELETE" });
       await refreshUserHistory();
-      renderNas();
+      renderHistorial();
     };
   });
 }
@@ -7215,7 +7314,8 @@ async function clearUserHistory() {
   if (!(await askConfirm("Borrar historial", "Se borrará el historial y los puntos de reproducción de este perfil.", []))) return;
   await api(`/api/v1/users/${encodeURIComponent(state.userProfile.id)}/history`, { method: "DELETE" });
   await refreshUserHistory();
-  renderNas();
+  if (state.tab === "historial") renderHistorial();
+  if (state.tab === "nas") renderNas();
 }
 
 function presenceState() {
@@ -7227,7 +7327,7 @@ function presenceState() {
 }
 
 function presencePayload(leaving) {
-  const section = ({ nas: "Archivos", drives: "Cloud", colas: "Descargas", actividad: "Actividad", ajustes: "Ajustes" })[state.tab] || state.tab;
+  const section = ({ nas: "Archivos", historial: "Historial", drives: "Cloud", colas: "Descargas", actividad: "Actividad", ajustes: "Ajustes" })[state.tab] || state.tab;
   return {
     client_id: clientId(),
     user_id: (state.userProfile && state.userProfile.id) || "",

@@ -769,11 +769,19 @@ fn rel_of(root: &FsPath, path: &FsPath) -> String {
 
 fn nas_drives_json_with_catalog(root: &FsPath, catalog: Option<&DriveCatalog>) -> Vec<Value> {
     let mut drives = Vec::new();
+    let mut saw_skipped_dir = false;
     let mounts = detect_mounts();
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_dir() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_dir() {
+                continue;
+            }
+            if !disk::is_listable_nas_drive(root, &path) {
+                saw_skipped_dir = true;
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
@@ -806,7 +814,7 @@ fn nas_drives_json_with_catalog(root: &FsPath, catalog: Option<&DriveCatalog>) -
             }));
         }
     }
-    if drives.is_empty() {
+    if drives.is_empty() && !saw_skipped_dir {
         let (total, free, avail) = space_for_path(root).unwrap_or((0, 0, 0));
         drives.push(json!({
             "name": "NAS",

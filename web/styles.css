@@ -220,13 +220,16 @@ textarea.field { min-height: 96px; resize: vertical; }
   grid-row: 1;
   height: calc(var(--nav-h) + var(--safe-b));
   padding: 8px 4px var(--safe-b);
-  display: grid; grid-template-columns: repeat(5, 1fr);
+  display: grid; grid-template-columns: repeat(6, 1fr);
   background: var(--md-sys-color-surface-container);
 }
 .nav-mobile .nav-btn {
   position: relative;
   display: grid; place-items: center; gap: 2px; min-height: 56px;
-  font-size: 11px; border-radius: var(--md-shape-lg); padding: 6px 2px;
+  font-size: 10px; border-radius: var(--md-shape-lg); padding: 6px 1px;
+}
+.nav-mobile .nav-btn span:last-child {
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .nav-btn { position: relative; }
 .nav-badge {
@@ -1030,7 +1033,10 @@ html.tv .preplay-back { min-height: 60px; font-size: 1.15rem; }
   background: var(--md-sys-color-secondary-container); color: var(--md-sys-color-on-secondary-container);
   font-weight: 650;
 }
-.history-panel { margin-top: 16px; display: grid; gap: 10px; }
+.history-panel { display: grid; gap: 10px; }
+.history-profile { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 8px; }
+.history-profile strong { font-size: 1.05rem; }
+.history-profile label { display: grid; gap: 4px; min-width: min(100%, 220px); flex: 1; }
 .history-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .history-head h2 { margin: 0; font-size: 1.05rem; }
 .continue-card, .history-item {

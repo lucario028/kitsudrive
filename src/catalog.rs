@@ -78,7 +78,10 @@ impl DriveCatalog {
     pub fn open(config_dir: &Path, nas_root: PathBuf) -> Arc<Self> {
         let dir = config_dir.join("drive-catalog");
         let _ = fs::create_dir_all(&dir);
-        let index = read_index(&dir).unwrap_or_default();
+        let mut index = read_index(&dir).unwrap_or_default();
+        if purge_phantom_drives(&dir, &mut index) {
+            let _ = write_index(&dir, &index);
+        }
         Arc::new(Self {
             dir,
             nas_root,
@@ -138,7 +141,7 @@ impl DriveCatalog {
                 } else {
                     disk::drive_identity(&self.nas_root, &mount.name)
                 };
-                let serial = if identity.serial.is_empty() {
+                let serial = if !disk::is_real_catalog_serial(&identity.serial) {
                     continue;
                 } else {
                     identity.serial
@@ -197,6 +200,7 @@ impl DriveCatalog {
             .index
             .drives
             .iter()
+            .filter(|drive| disk::is_real_catalog_serial(&drive.serial))
             .map(|drive| {
                 let online = inner.online.contains_key(&drive.serial);
                 let indexing = inner.indexing.as_deref() == Some(drive.serial.as_str())
@@ -422,10 +426,16 @@ fn current_mounts(nas_root: &Path) -> Vec<MountInfoLite> {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
+        if !disk::is_connected_drive_mount(nas_root, &path) {
+            continue;
+        }
         let (total, free, avail) = if disk::drive_is_sleeping(nas_root, &name) {
             disk::remembered_drive_space(&name).unwrap_or((0, 0, 0))
         } else {
@@ -549,6 +559,29 @@ fn tree_file_name(serial: &str) -> String {
     }
 }
 
+fn phantom_catalog_drive(drive: &CatalogDrive) -> bool {
+    drive.serial.starts_with("inode-")
+        || (!disk::is_real_catalog_serial(&drive.serial) && drive.file_count == 0)
+}
+
+fn purge_phantom_drives(dir: &Path, index: &mut CatalogIndex) -> bool {
+    let before = index.drives.len();
+    let removed: Vec<String> = index
+        .drives
+        .iter()
+        .filter(|drive| phantom_catalog_drive(drive))
+        .map(|drive| drive.serial.clone())
+        .collect();
+    if removed.is_empty() {
+        return false;
+    }
+    index.drives.retain(|drive| !phantom_catalog_drive(drive));
+    for serial in removed {
+        let _ = fs::remove_file(dir.join(tree_file_name(&serial)));
+    }
+    index.drives.len() != before
+}
+
 fn read_index(dir: &Path) -> Option<CatalogIndex> {
     let text = fs::read_to_string(dir.join("catalog-index.json")).ok()?;
     serde_json::from_str(&text).ok()
@@ -592,71 +625,135 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    fn wait_indexed(catalog: &DriveCatalog, serial: &str) {
-        for _ in 0..50 {
-            if catalog
-                .drive(serial)
-                .map(|drive| drive.indexed_at > 0)
-                .unwrap_or(false)
-            {
-                return;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        panic!("el disco {serial} no terminó de indexarse");
+    #[test]
+    fn no_cataloga_carpetas_sueltas_ni_seriales_inode() {
+        let dir = tempdir().unwrap();
+        let nas = dir.path().join("hdds");
+        fs::create_dir_all(nas.join("HGST_1TB")).unwrap();
+        fs::create_dir_all(nas.join("disco1").join("Peliculas")).unwrap();
+        fs::write(nas.join("disco1").join("Peliculas").join("nota.txt"), b"hola").unwrap();
+        let catalog = DriveCatalog::open(&dir.path().join("config"), nas.clone());
+        catalog.poll_once();
+        assert!(
+            catalog.drives_json().is_empty(),
+            "una carpeta sin montaje real no debe entrar al catálogo: {:?}",
+            catalog.drives_json()
+        );
+        assert!(!disk::is_listable_nas_drive(&nas, &nas.join("HGST_1TB")));
+        assert!(disk::is_listable_nas_drive(&nas, &nas.join("disco1")));
     }
 
     #[test]
-    fn el_serial_conserva_el_registro_si_cambia_el_nombre() {
+    fn purga_seriales_inode_al_cargar_el_catalogo() {
         let dir = tempdir().unwrap();
+        let config = dir.path().join("config");
+        let catalog_dir = config.join("drive-catalog");
+        fs::create_dir_all(&catalog_dir).unwrap();
+        let index = CatalogIndex {
+            drives: vec![
+                CatalogDrive {
+                    serial: "inode-45826-251989".into(),
+                    model: String::new(),
+                    last_label: "HGST_1TB".into(),
+                    last_mount_name: "HGST_1TB".into(),
+                    total_bytes: 14 * 1024 * 1024 * 1024,
+                    free_bytes: 12 * 1024 * 1024 * 1024,
+                    file_count: 0,
+                    dir_count: 0,
+                    indexed_at: 1,
+                    last_seen: 1,
+                },
+                CatalogDrive {
+                    serial: "JR1000REAL".into(),
+                    model: "HGST".into(),
+                    last_label: "HGST_1TB".into(),
+                    last_mount_name: "HGST_1TB".into(),
+                    total_bytes: 1000,
+                    free_bytes: 400,
+                    file_count: 3,
+                    dir_count: 1,
+                    indexed_at: 2,
+                    last_seen: 2,
+                },
+            ],
+        };
+        write_index(&catalog_dir, &index).unwrap();
+        write_tree(
+            &catalog_dir.join(tree_file_name("inode-45826-251989")),
+            &TreeNode {
+                name: "HGST_1TB".into(),
+                is_dir: true,
+                ..TreeNode::default()
+            },
+        )
+        .unwrap();
         let nas = dir.path().join("hdds");
-        fs::create_dir_all(nas.join("disco-viejo").join("Peliculas")).unwrap();
-        fs::write(nas.join("disco-viejo").join("Peliculas").join("nota.txt"), b"hola").unwrap();
-        let catalog = DriveCatalog::open(&dir.path().join("config"), nas.clone());
-        catalog.start();
-        catalog.poll_once();
-        let serial = catalog.drives_json()[0]["serial"].as_str().unwrap().to_string();
-        wait_indexed(&catalog, &serial);
-        fs::rename(nas.join("disco-viejo"), nas.join("disco-nuevo")).unwrap();
+        fs::create_dir_all(&nas).unwrap();
+        let catalog = DriveCatalog::open(&config, nas);
+        let drives = catalog.drives_json();
+        assert_eq!(drives.len(), 1, "{drives:?}");
+        assert_eq!(drives[0]["serial"], "JR1000REAL");
+        let saved = read_index(&catalog_dir).unwrap();
+        assert_eq!(saved.drives.len(), 1);
+        assert_eq!(saved.drives[0].serial, "JR1000REAL");
+        assert!(!catalog_dir.join(tree_file_name("inode-45826-251989")).exists());
+    }
+
+    #[test]
+    fn el_catalogo_sembrado_conserva_el_arbol_offline() {
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("config");
+        let catalog_dir = config.join("drive-catalog");
+        fs::create_dir_all(&catalog_dir).unwrap();
+        let serial = "JR1000REAL";
+        write_index(
+            &catalog_dir,
+            &CatalogIndex {
+                drives: vec![CatalogDrive {
+                    serial: serial.into(),
+                    model: "HGST".into(),
+                    last_label: "HGST_1TB".into(),
+                    last_mount_name: "HGST_1TB".into(),
+                    total_bytes: 1000,
+                    free_bytes: 400,
+                    file_count: 1,
+                    dir_count: 2,
+                    indexed_at: 9,
+                    last_seen: 9,
+                }],
+            },
+        )
+        .unwrap();
+        write_tree(
+            &catalog_dir.join(tree_file_name(serial)),
+            &TreeNode {
+                name: "HGST_1TB".into(),
+                is_dir: true,
+                children: vec![TreeNode {
+                    name: "Peliculas".into(),
+                    is_dir: true,
+                    children: vec![TreeNode {
+                        name: "nota.txt".into(),
+                        is_dir: false,
+                        size: 4,
+                        ..TreeNode::default()
+                    }],
+                    ..TreeNode::default()
+                }],
+                ..TreeNode::default()
+            },
+        )
+        .unwrap();
+        let nas = dir.path().join("hdds");
+        fs::create_dir_all(nas.join("HGST_1TB")).unwrap();
+        let catalog = DriveCatalog::open(&config, nas);
         catalog.poll_once();
         let drives = catalog.drives_json();
         assert_eq!(drives.len(), 1, "{drives:?}");
-        assert_eq!(drives[0]["serial"], serial);
-        assert_eq!(drives[0]["last_mount_name"], "disco-nuevo");
-        let (_, entries) = catalog.list(&serial, "Peliculas").unwrap();
+        assert_eq!(drives[0]["online"], false);
+        let (_, entries) = catalog.list(serial, "Peliculas").unwrap();
         assert!(entries.iter().any(|entry| entry.name == "nota.txt"));
-    }
-
-    #[test]
-    fn reconectar_vuelve_a_indexar_el_arbol() {
-        let dir = tempdir().unwrap();
-        let nas = dir.path().join("hdds");
-        let drive = nas.join("disco1");
-        fs::create_dir_all(drive.join("Series")).unwrap();
-        fs::write(drive.join("Series").join("uno.txt"), b"1").unwrap();
-        let catalog = DriveCatalog::open(&dir.path().join("config"), nas.clone());
-        catalog.start();
-        catalog.poll_once();
-        let serial = catalog.drives_json()[0]["serial"].as_str().unwrap().to_string();
-        wait_indexed(&catalog, &serial);
-        let first = catalog.drive(&serial).unwrap().indexed_at;
-        fs::rename(&drive, dir.path().join("fuera")).unwrap();
-        catalog.poll_once();
-        assert_eq!(catalog.drives_json()[0]["online"], false);
-        thread::sleep(Duration::from_secs(1));
-        fs::rename(dir.path().join("fuera"), &drive).unwrap();
-        fs::write(drive.join("Series").join("dos.txt"), b"2").unwrap();
-        catalog.poll_once();
-        let mut hits = Vec::new();
-        for _ in 0..50 {
-            hits = catalog.search(&serial, "dos").unwrap_or_default();
-            if hits.iter().any(|entry| entry.name == "dos.txt") {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        let second = catalog.drive(&serial).unwrap();
-        assert!(second.indexed_at >= first);
-        assert!(hits.iter().any(|entry| entry.name == "dos.txt"), "{hits:?}");
+        let hits = catalog.search(serial, "nota").unwrap();
+        assert!(hits.iter().any(|entry| entry.name == "nota.txt"));
     }
 }

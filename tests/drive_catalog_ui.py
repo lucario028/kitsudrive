@@ -94,6 +94,16 @@ def main():
         context, page = open_app(browser, 390, 844)
         page.evaluate("() => { setTab('nas'); return openNas(''); }")
         page.wait_for_selector(".drive-card")
+        nas_text = page.locator("#tab-nas").inner_text()
+        assert "Continuar donde te quedaste" not in nas_text, nas_text
+        assert "Historial" not in nas_text, nas_text
+        page.evaluate("() => setTab('historial')")
+        page.wait_for_selector("#historial-panel")
+        hist = page.locator("#tab-historial").inner_text()
+        assert "Continuar donde te quedaste" in hist or "Todavía no hay un punto" in hist, hist
+        assert "Carpetas y videos recientes" in hist, hist
+        page.evaluate("() => { setTab('nas'); return openNas(''); }")
+        page.wait_for_selector(".drive-card")
         assert_menu_visible(page, "móvil")
         if ARTIFACTS:
             page.screenshot(path=os.path.join(ARTIFACTS, "drive_menu_mobile_390.png"), full_page=False)
@@ -113,15 +123,12 @@ def main():
         if ARTIFACTS:
             page.screenshot(path=os.path.join(ARTIFACTS, "drive_menu_tv_1280.png"), full_page=False)
 
-        wait_indexed(page)
-        drive = os.path.join(NAS, "disco1")
-        hidden = os.path.join(NAS, "..", "disco1-offline")
-        os.rename(drive, hidden)
-        page.wait_for_timeout(400)
         page.evaluate("() => openNas('')")
         page.wait_for_selector("#nas-offline:not(.hidden)", timeout=15000)
         offline_text = page.locator("#nas-offline").inner_text()
         assert "Desconectado" in offline_text and "Discos desconectados" in offline_text, offline_text
+        assert "inode-" not in offline_text, offline_text
+        assert "HGST_1TB" not in page.locator("#nas-drives").inner_text()
         page.locator("[data-offline-drive]").first.click()
         page.wait_for_selector("#offline-banner")
         banner = page.locator("#offline-banner").inner_text()

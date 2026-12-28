@@ -14,6 +14,7 @@ ANDROID_UA = (
 )
 TABS = [
     ("nas", ".drive-card, .file-row, .file-card, #nas-list"),
+    ("historial", ".history-panel, .continue-card, .card"),
     ("colas", ".compact-job, .card"),
     ("actividad", ".card, .tab.active"),
     ("drives", ".provider-card, .account-card, .card"),

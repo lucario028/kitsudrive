@@ -16,6 +16,7 @@ WEBOS_UA = (
 HEADINGS = [
     ("colas", ("Descargas",)),
     ("nas", ("Archivos",)),
+    ("historial", ("Historial",)),
     ("drives", ("Cloud", "Unidades remotas")),
     ("actividad", ("Actividad",)),
     ("ajustes", ("Ajustes",)),

@@ -1,10 +1,64 @@
 use openlist_descargas::engine::DownloadManager;
 use openlist_descargas::persist::StorePaths;
 use openlist_descargas::server::{router, ServerState};
+use serde_json::json;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use tempfile::tempdir;
+
+fn seed_offline_catalog(config_dir: &Path) {
+    let catalog_dir = config_dir.join("drive-catalog");
+    fs::create_dir_all(&catalog_dir).unwrap();
+    fs::write(
+        catalog_dir.join("catalog-index.json"),
+        serde_json::to_vec_pretty(&json!({
+            "drives": [{
+                "serial": "JR1000REAL",
+                "model": "HGST",
+                "last_label": "HGST_1TB",
+                "last_mount_name": "HGST_1TB",
+                "total_bytes": 1000,
+                "free_bytes": 400,
+                "file_count": 1,
+                "dir_count": 2,
+                "indexed_at": 9,
+                "last_seen": 9
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let tree = json!({
+        "name": "HGST_1TB",
+        "is_dir": true,
+        "size": 4,
+        "modified": 1,
+        "children": [{
+            "name": "Peliculas",
+            "is_dir": true,
+            "size": 4,
+            "modified": 1,
+            "children": [{
+                "name": "Anime",
+                "is_dir": true,
+                "size": 4,
+                "modified": 1,
+                "children": [{
+                    "name": "capitulo.txt",
+                    "is_dir": false,
+                    "size": 4,
+                    "modified": 1
+                }]
+            }]
+        }]
+    });
+    let file = fs::File::create(catalog_dir.join("JR1000REAL.tree.json.gz")).unwrap();
+    let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+    encoder.write_all(&serde_json::to_vec(&tree).unwrap()).unwrap();
+    encoder.finish().unwrap();
+}
 
 async fn spawn() -> (String, String, tempfile::TempDir) {
     let dir = tempdir().unwrap();
@@ -17,6 +71,8 @@ async fn spawn() -> (String, String, tempfile::TempDir) {
         b"hola",
     )
     .unwrap();
+    fs::create_dir_all(nas.join("HGST_1TB")).unwrap();
+    seed_offline_catalog(&paths.config_dir);
     let manager = DownloadManager::new(paths.clone(), true, tokio::runtime::Handle::current());
     let token = "token-drive-catalog-ui".to_string();
     let state = ServerState::new(paths, manager, nas, token.clone());

@@ -259,21 +259,21 @@ pub struct DriveIdentity {
 /// Identifica un disco montado por su número de serie de hardware.
 /// `lsblk` va primero porque no despierta un disco en reposo. `smartctl -i`
 /// y el modo `-d sat` cubren puentes USB que ocultan el serial.
+/// Nunca inventa un serial `inode-…` a partir de una carpeta suelta.
 pub fn drive_identity(nas_root: &Path, name: &str) -> DriveIdentity {
-    let folder = match drive_folder(nas_root, name) {
-        Ok(folder) => folder,
-        Err(_) => return DriveIdentity::default(),
-    };
+    if !is_connected_drive_mount(nas_root, &nas_root.join(name)) {
+        return DriveIdentity::default();
+    }
     if let Ok(mapped) = resolve_drive_device(nas_root, name) {
         if mapped.independent_mount && mapped.device.starts_with("/dev/") {
             if let Some(identity) = identity_from_lsblk(&mapped.device, &mapped.partition) {
-                if !identity.serial.is_empty() {
+                if is_real_catalog_serial(&identity.serial) {
                     return identity;
                 }
             }
             if !device_is_sleeping(&mapped.device) {
                 if let Some(identity) = identity_from_smartctl(&mapped.device) {
-                    if !identity.serial.is_empty() {
+                    if is_real_catalog_serial(&identity.serial) {
                         return identity;
                     }
                 }
@@ -288,18 +288,86 @@ pub fn drive_identity(nas_root: &Path, name: &str) -> DriveIdentity {
             }
         }
     }
-    fallback_folder_identity(&folder)
+    DriveIdentity::default()
 }
 
-fn fallback_folder_identity(folder: &Path) -> DriveIdentity {
-    use std::os::unix::fs::MetadataExt;
-    match fs::metadata(folder) {
-        Ok(meta) => DriveIdentity {
-            serial: format!("inode-{}-{}", meta.dev(), meta.ino()),
-            model: String::new(),
-        },
-        Err(_) => DriveIdentity::default(),
+pub fn is_real_catalog_serial(serial: &str) -> bool {
+    let serial = serial.trim();
+    !serial.is_empty() && !serial.starts_with("inode-")
+}
+
+/// Un directorio bajo `--nas-root` es un disco conectado solo si es un punto
+/// de montaje real: aparece en `/proc/mounts` como dispositivo de bloque, o
+/// su `st_dev` es distinto del de `--nas-root`.
+pub fn is_connected_drive_mount(nas_root: &Path, folder: &Path) -> bool {
+    if folder_is_block_mount(folder) {
+        return true;
     }
+    match (stat_dev(folder), stat_dev(nas_root)) {
+        (Some(folder_dev), Some(root_dev)) => folder_dev != root_dev,
+        _ => false,
+    }
+}
+
+/// Lista un disco montado, o una carpeta de biblioteca con contenido.
+/// Una carpeta vacía que quedó en el sistema de archivos raíz no es un HDD.
+pub fn is_listable_nas_drive(nas_root: &Path, folder: &Path) -> bool {
+    if is_connected_drive_mount(nas_root, folder) {
+        return true;
+    }
+    folder_has_entries(folder)
+}
+
+fn folder_is_block_mount(folder: &Path) -> bool {
+    let want = normalize_mount_path(&folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf()));
+    let Ok(text) = fs::read_to_string("/proc/mounts") else {
+        return false;
+    };
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(source) = parts.next() else { continue };
+        let Some(target) = parts.next() else { continue };
+        if !source.starts_with("/dev/") {
+            continue;
+        }
+        let target_path = PathBuf::from(unescape_mount_field(target));
+        let target_canon = target_path.canonicalize().unwrap_or(target_path);
+        if normalize_mount_path(&target_canon) == want {
+            return true;
+        }
+    }
+    false
+}
+
+fn folder_has_entries(folder: &Path) -> bool {
+    fs::read_dir(folder)
+        .ok()
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false)
+}
+
+fn stat_dev(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    fs::metadata(canon).ok().map(|meta| meta.dev())
+}
+
+fn normalize_mount_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let trimmed = text.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn unescape_mount_field(value: &str) -> String {
+    value
+        .replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
 }
 
 fn identity_from_lsblk(device: &str, partition: &str) -> Option<DriveIdentity> {
@@ -1186,6 +1254,23 @@ mod tests {
             device: "/dev/sdb".into(),
             independent_mount: true,
         }
+    }
+
+    #[test]
+    fn rechaza_serial_inode_y_carpeta_vacia_sin_montaje() {
+        assert!(!is_real_catalog_serial(""));
+        assert!(!is_real_catalog_serial("inode-45826-251989"));
+        assert!(is_real_catalog_serial("JR1000"));
+        assert!(is_real_catalog_serial("uuid:1234-ABCD"));
+        let dir = tempfile::tempdir().unwrap();
+        let nas = dir.path().join("hdds");
+        std::fs::create_dir_all(nas.join("HGST_1TB")).unwrap();
+        std::fs::create_dir_all(nas.join("disco1")).unwrap();
+        std::fs::write(nas.join("disco1").join("nota.txt"), b"hola").unwrap();
+        assert!(!is_connected_drive_mount(&nas, &nas.join("HGST_1TB")));
+        assert!(!is_listable_nas_drive(&nas, &nas.join("HGST_1TB")));
+        assert!(is_listable_nas_drive(&nas, &nas.join("disco1")));
+        assert!(drive_identity(&nas, "HGST_1TB").serial.is_empty());
     }
 
     #[test]
