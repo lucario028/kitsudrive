@@ -4866,6 +4866,38 @@ fn queue_json(queue: &DownloadQueue, queues: &[DownloadQueue], config: &AppConfi
         "dest_dir": queue.dest_dir,
         "max_parallel": queue.max_parallel,
         "paused": queue.paused,
+        "start_mode": queue.start_mode,
+        "schedule_start": queue.schedule_start,
+        "schedule_end": queue.schedule_end,
+        "schedule_days": queue.schedule_days,
+        "schedule_user_hold": queue.schedule_user_hold,
+        "schedule_override": queue.schedule_override,
+        "schedule_active": crate::queue_schedule::schedule_active_at(
+            &queue.schedule_start,
+            &queue.schedule_end,
+            &queue.schedule_days,
+            chrono::Local::now(),
+        ),
+        "waiting_for_schedule": queue.start_mode == crate::models::QueueStartMode::Scheduled
+            && !crate::queue_schedule::schedule_active_at(
+                &queue.schedule_start,
+                &queue.schedule_end,
+                &queue.schedule_days,
+                chrono::Local::now(),
+            )
+            && !queue.schedule_override,
+        "next_window_label": crate::queue_schedule::next_window_label(
+            &queue.schedule_start,
+            &queue.schedule_end,
+            &queue.schedule_days,
+            chrono::Local::now(),
+        ),
+        "schedule_window_label": crate::queue_schedule::window_label(
+            &queue.schedule_start,
+            &queue.schedule_end,
+        ),
+        "speed_limit_kbps": queue.speed_limit_kbps,
+        "speed_limit_mbps": queue.speed_limit_kbps as f64 / 1000.0,
         "existing_policy": queue.existing_policy,
         "auto_extract": queue.auto_extract.unwrap_or(config.default_auto_extract),
         "auto_extract_override": queue.auto_extract,
@@ -4902,12 +4934,27 @@ struct QueueBody {
     auto_extract: Option<bool>,
     extract_dir: Option<String>,
     delete_archive_after_extract: Option<bool>,
+    start_mode: Option<String>,
+    schedule_start: Option<String>,
+    schedule_end: Option<String>,
+    schedule_days: Option<Vec<u8>>,
+    speed_limit_kbps: Option<u64>,
+    speed_limit_mbps: Option<f64>,
+}
+
+fn speed_limit_from_body(body: &QueueBody) -> Option<u64> {
+    if let Some(kbps) = body.speed_limit_kbps {
+        return Some(crate::rate_limit::clamp_kbps(kbps));
+    }
+    body.speed_limit_mbps
+        .map(crate::rate_limit::mbps_to_kbps)
 }
 
 async fn queues_create(
     State(state): State<Arc<ServerState>>,
     Json(body): Json<QueueBody>,
 ) -> ApiResult<Json<Value>> {
+    let speed_limit = speed_limit_from_body(&body);
     let dest = body
         .dest_dir
         .filter(|s| !s.trim().is_empty())
@@ -4920,11 +4967,26 @@ async fn queues_create(
         queue.max_parallel = DownloadQueue::clamp_parallel(parallel);
     }
     queue.auto_extract = body.auto_extract;
+    queue.delete_archive_after_extract = body.delete_archive_after_extract;
+    if let Some(mode) = body.start_mode.as_deref().and_then(crate::models::QueueStartMode::parse) {
+        queue.start_mode = mode;
+    }
+    if let Some(start) = body.schedule_start.clone() {
+        queue.schedule_start = start;
+    }
+    if let Some(end) = body.schedule_end.clone() {
+        queue.schedule_end = end;
+    }
+    if let Some(days) = body.schedule_days.clone() {
+        queue.schedule_days = days;
+    }
+    if let Some(limit) = speed_limit {
+        queue.speed_limit_kbps = limit;
+    }
     queue.extract_dir = body
         .extract_dir
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
-    queue.delete_archive_after_extract = body.delete_archive_after_extract;
     fs::create_dir_all(&queue.dest_dir).ok();
     let id = state.manager.create_queue(queue);
     let config = persist::load_config(&state.paths);
@@ -4943,9 +5005,18 @@ async fn queues_patch(
     Json(body): Json<QueueBody>,
 ) -> ApiResult<Json<Value>> {
     let id = parse_id(&id)?;
-    if state.manager.queue(id).is_none() {
-        return Err(ApiError::not_found("No existe esa cola"));
-    }
+    let previous = state
+        .manager
+        .queue(id)
+        .ok_or_else(|| ApiError::not_found("No existe esa cola"))?;
+    let mode_changed = body
+        .start_mode
+        .as_deref()
+        .and_then(crate::models::QueueStartMode::parse)
+        .is_some_and(|mode| mode != previous.start_mode);
+    let schedule_changed = body.schedule_start.is_some()
+        || body.schedule_end.is_some()
+        || body.schedule_days.is_some();
     state.manager.update_queue(id, |queue| {
         if let Some(name) = body.name.clone() {
             queue.name = name;
@@ -4972,7 +5043,27 @@ async fn queues_patch(
         if body.delete_archive_after_extract.is_some() {
             queue.delete_archive_after_extract = body.delete_archive_after_extract;
         }
+        if let Some(mode) = body.start_mode.as_deref().and_then(crate::models::QueueStartMode::parse) {
+            queue.start_mode = mode;
+        }
+        if let Some(start) = body.schedule_start.clone() {
+            queue.schedule_start = start;
+        }
+        if let Some(end) = body.schedule_end.clone() {
+            queue.schedule_end = end;
+        }
+        if let Some(days) = body.schedule_days.clone() {
+            queue.schedule_days = days;
+        }
+        if let Some(limit) = speed_limit_from_body(&body) {
+            queue.speed_limit_kbps = limit;
+        }
     });
+    if mode_changed {
+        state.manager.sync_queue_mode(id);
+    } else if schedule_changed {
+        state.manager.apply_queue_schedules();
+    }
     let config = persist::load_config(&state.paths);
     let queues = state.manager.snapshot();
     let queue = queues

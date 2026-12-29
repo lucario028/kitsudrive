@@ -783,3 +783,55 @@ async fn nas_extract_subcarpeta_configurable() {
         "dos"
     );
 }
+
+#[tokio::test]
+async fn cola_guarda_modo_horario_y_limite() {
+    let (base, token, dir) = spawn().await;
+    let http = client();
+    let auth = format!("Bearer {token}");
+    let dest = dir.path().join("hdds").join("disco1");
+
+    let created = http
+        .post(format!("{base}/api/v1/queues"))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "name": "Noche",
+            "dest_dir": dest,
+            "start_mode": "scheduled",
+            "schedule_start": "23:00",
+            "schedule_end": "07:00",
+            "schedule_days": [1, 2, 3, 4, 5],
+            "speed_limit_mbps": 1.5
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 200);
+    let queue: Value = created.json().await.unwrap();
+    assert_eq!(queue["start_mode"], "scheduled");
+    assert_eq!(queue["schedule_start"], "23:00");
+    assert_eq!(queue["schedule_end"], "07:00");
+    assert_eq!(queue["schedule_days"], json!([1, 2, 3, 4, 5]));
+    assert_eq!(queue["speed_limit_kbps"], 1500);
+    assert_eq!(queue["speed_limit_mbps"], 1.5);
+    assert!(queue["schedule_active"].is_boolean());
+    assert!(queue["waiting_for_schedule"].is_boolean());
+    assert!(queue["next_window_label"].as_str().unwrap().len() > 0);
+    let id = queue["id"].as_str().unwrap().to_string();
+
+    let patched = http
+        .patch(format!("{base}/api/v1/queues/{id}"))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "start_mode": "manual",
+            "speed_limit_kbps": 0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patched.status(), 200);
+    let patched: Value = patched.json().await.unwrap();
+    assert_eq!(patched["start_mode"], "manual");
+    assert_eq!(patched["paused"], true);
+    assert_eq!(patched["speed_limit_kbps"], 0);
+}

@@ -810,6 +810,45 @@ body.system-status-open { overflow: hidden; }
   box-shadow: 0 8px 24px rgba(0,0,0,.35);
 }
 .history-pop button { display: block; width: 100%; text-align: left; background: none; border: 0; color: inherit; padding: 10px 12px; border-radius: 8px; }
+.queue-badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.queue-mode-pill, .queue-limit-pill {
+  display: inline-flex; align-items: center; min-height: 28px;
+  padding: 0 10px; border-radius: 999px;
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+  font-size: 0.86rem; font-weight: 650;
+}
+.queue-limit-pill {
+  background: var(--md-sys-color-tertiary-container, var(--md-sys-color-secondary-container));
+  color: var(--md-sys-color-on-tertiary-container, var(--md-sys-color-on-secondary-container));
+}
+.queue-mode-field { display: grid; gap: 8px; }
+.schedule-times {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 8px 0;
+}
+.schedule-times label { display: grid; gap: 6px; }
+.schedule-times .field { width: 100%; min-width: 0; }
+.segment { display: flex; flex-wrap: wrap; gap: 6px; }
+.segment button, .day-pill {
+  border: 1px solid var(--md-sys-color-outline-variant);
+  min-height: 40px; min-width: 40px; padding: 0 12px; border-radius: 999px;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+}
+.segment button.active, .day-pill.active {
+  border-color: transparent;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+  font-weight: 650;
+}
+.day-pills, .limit-presets { display: flex; flex-wrap: wrap; gap: 6px; }
+@media (max-width: 520px) {
+  .schedule-times { grid-template-columns: 1fr; }
+}
+.compact-job [data-act="toggle"] { gap: 4px; }
 .compact-job { cursor: pointer; }
 .compact-job .row { align-items: center; }
 .job-detail-screen { display: grid; gap: 12px; }

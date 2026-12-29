@@ -673,6 +673,8 @@ function renderQueueList() {
   }
   const list = $("queue-list");
   if (!list) return;
+  const scroller = document.querySelector("main");
+  const scrollTop = scroller ? scroller.scrollTop : 0;
   const queues = state.queues || [];
   if (!queues.length) {
     list.innerHTML = `<div class="card muted">No hay colas. Crea una para empezar a descargar.</div>`;
@@ -680,18 +682,63 @@ function renderQueueList() {
   }
   list.innerHTML = queues.map(queueCard).join("");
   queues.forEach((q) => bindQueue(q));
+  if (scroller) scroller.scrollTop = scrollTop;
+}
+
+function queueModeLabel(q) {
+  const mode = q.start_mode || "auto";
+  if (mode === "manual") return q.paused ? "En pausa (manual)" : "Manual";
+  if (mode === "scheduled") {
+    const window = q.schedule_window_label || `${q.schedule_start || "00:00"}–${q.schedule_end || "07:00"}`;
+    let state = q.next_window_label || "Esperando";
+    if (q.schedule_override) state = "En marcha";
+    else if (q.schedule_active) state = q.paused ? "En pausa" : "En horario";
+    return `Horario · ${window} · ${state}`;
+  }
+  return q.paused ? "Al recibir · Pausada" : "Al recibir";
+}
+
+function queueLimitLabel(q) {
+  const kbps = Number(q && q.speed_limit_kbps) || 0;
+  if (kbps <= 0) return "";
+  const mb = kbps / 1000;
+  const text = mb >= 10 || Number.isInteger(mb) ? String(mb >= 10 ? Math.round(mb) : mb) : mb.toFixed(1);
+  return `Máx ${text} MB/s`;
+}
+
+function queueLimitMbpsValue(q) {
+  const kbps = Number(q && q.speed_limit_kbps) || 0;
+  if (kbps <= 0) return "";
+  const mb = kbps / 1000;
+  return Number.isInteger(mb) ? String(mb) : String(Math.round(mb * 10) / 10);
+}
+
+function queueBadges(q) {
+  const limit = queueLimitLabel(q);
+  return `<div class="queue-badges">
+    <div class="queue-mode-pill">${esc(queueModeLabel(q))}</div>
+    ${limit ? `<div class="queue-limit-pill">${esc(limit)}</div>` : ""}
+  </div>`;
+}
+
+function queueToggleLabel(q) {
+  if (!q.paused) return "Pausar";
+  return (q.start_mode || "auto") === "manual" ? "Iniciar" : "Continuar";
 }
 
 function queueCard(q) {
   const remaining = Math.max(0, (q.total_bytes || 0) - (q.downloaded_bytes || 0));
+  const running = !q.paused;
+  const toggle = queueToggleLabel(q);
   return `<article class="card compact-job" data-qid="${q.id}">
     <div class="row" style="justify-content:space-between">
       <div>
         <strong>${esc(q.name)}</strong>
-        <div class="muted">${q.paused ? "Pausada" : "Activa"} · ${fmtSpeed(q.speed_bps)} · ETA ${fmtEta(remaining, q.speed_bps)}</div>
+        ${queueBadges(q)}
+        <div class="muted">${running ? "Activa" : "Pausada"} · ${fmtSpeed(q.speed_bps)} · ETA ${fmtEta(remaining, q.speed_bps)}</div>
       </div>
       <div class="row">
-        <button type="button" class="icon-btn" data-act="toggle" aria-label="${q.paused ? "Reanudar" : "Pausar"}" title="${q.paused ? "Reanudar" : "Pausar"}"><span class="material-symbols-rounded">${q.paused ? "play_arrow" : "pause"}</span></button>
+        <button type="button" class="btn small" data-act="toggle" aria-label="${toggle}" title="${toggle}"><span class="material-symbols-rounded">${running ? "pause" : "play_arrow"}</span>${toggle}</button>
         <button type="button" class="icon-btn" data-act="edit" aria-label="Editar" title="Editar"><span class="material-symbols-rounded">edit</span></button>
         <button type="button" class="icon-btn" data-act="clear" aria-label="Limpiar" title="Limpiar"><span class="material-symbols-rounded">cleaning_services</span></button>
         <button type="button" class="icon-btn" data-act="delete" aria-label="Eliminar" title="Eliminar"><span class="material-symbols-rounded">delete</span></button>
@@ -716,7 +763,7 @@ function renderQueueDetail() {
   const tab = state.queueDetailTab === "cola" ? "cola" : "resumen";
   const samples = state.queueSpeed[q.id] || [];
   root.innerHTML = `
-    <div class="job-detail-screen">
+    <div class="job-detail-screen" data-qid="${q.id}">
       <div class="row">
         <button type="button" class="icon-btn" id="queue-detail-back" aria-label="Volver"><span class="material-symbols-rounded">arrow_back</span></button>
         <h2 style="flex:1;margin:0">${esc(q.name)}</h2>
@@ -730,7 +777,9 @@ function renderQueueDetail() {
         <div class="card">
           ${bar(q.downloaded_bytes, q.total_bytes)}
           <div class="muted">${fmtBytes(q.downloaded_bytes)} / ${fmtBytes(q.total_bytes)} · ${fmtSpeed(q.speed_bps)} · ETA ${fmtEta(remaining, q.speed_bps)}</div>
+          ${queueBadges(q)}
           <div class="muted">${esc(q.dest_dir)} · ${q.max_parallel} en paralelo · ${q.paused ? "Pausada" : "Activa"}</div>
+          <div class="row"><button type="button" class="btn small" data-act="toggle">${queueToggleLabel(q)}</button></div>
           <div class="muted">Disco: libre ${fmtBytes(disk.free_bytes)} de ${fmtBytes(disk.total_bytes)}${disk.summary ? " · " + esc(disk.summary) : ""}</div>
           ${bar(used, disk.total_bytes, disk.level)}
         </div>` : `
@@ -836,12 +885,42 @@ function bindQueue(q) {
 function editQueue(q) {
   const settings = state.settings || {};
   const slot = $("queue-form-slot");
+  const mode = (q && q.start_mode) || "auto";
+  const days = new Set((q && q.schedule_days && q.schedule_days.length ? q.schedule_days : [1, 2, 3, 4, 5, 6, 7]).map(Number));
+  const dayButtons = [["L", 1], ["M", 2], ["X", 3], ["J", 4], ["V", 5], ["S", 6], ["D", 7]]
+    .map(([label, day]) => `<button type="button" class="day-pill ${days.has(day) ? "active" : ""}" data-day="${day}">${label}</button>`)
+    .join("");
   slot.innerHTML = `<form class="card" id="queue-form">
     <h3>${q ? "Editar cola" : "Nueva cola"}</h3>
     <label>Nombre<input class="field" id="qf-name" value="${esc(q ? q.name : "Cola principal")}"></label>
     <label>Carpeta de destino</label>
     <div class="row"><input class="field" id="qf-dest" value="${esc(q ? q.dest_dir : (settings.default_download_dir || "/srv/hdds"))}"><button class="btn ghost" type="button" id="qf-dest-browse">Explorar...</button></div>
     <label>Descargas paralelas<input class="field" id="qf-parallel" type="number" min="1" max="32" value="${q ? q.max_parallel : (settings.default_parallel || 3)}"></label>
+    <div class="queue-mode-field">
+      <span>Inicio de descargas</span>
+      <div class="segment" id="qf-mode" role="group" aria-label="Modo de la cola">
+        <button type="button" data-mode="auto" class="${mode === "auto" ? "active" : ""}">Al recibir</button>
+        <button type="button" data-mode="manual" class="${mode === "manual" ? "active" : ""}">Manual</button>
+        <button type="button" data-mode="scheduled" class="${mode === "scheduled" ? "active" : ""}">Horario</button>
+      </div>
+    </div>
+    <div id="qf-schedule" class="${mode === "scheduled" ? "" : "hidden"}">
+      <div class="schedule-times">
+        <label>Inicio<input class="field" id="qf-start" type="time" value="${esc((q && q.schedule_start) || "00:00")}"></label>
+        <label>Fin<input class="field" id="qf-end" type="time" value="${esc((q && q.schedule_end) || "07:00")}"></label>
+      </div>
+      <div class="day-pills" id="qf-days" aria-label="Días">${dayButtons}</div>
+    </div>
+    <div class="queue-mode-field">
+      <label>Límite de velocidad (MB/s)<input class="field" id="qf-limit" type="number" min="0" step="0.1" inputmode="decimal" placeholder="Sin límite" value="${esc(queueLimitMbpsValue(q))}"></label>
+      <div class="limit-presets" id="qf-limit-presets">
+        <button type="button" class="day-pill ${!queueLimitLabel(q) ? "active" : ""}" data-limit="0">Sin límite</button>
+        <button type="button" class="day-pill ${queueLimitMbpsValue(q) === "1" ? "active" : ""}" data-limit="1">1 MB/s</button>
+        <button type="button" class="day-pill ${queueLimitMbpsValue(q) === "5" ? "active" : ""}" data-limit="5">5 MB/s</button>
+        <button type="button" class="day-pill ${queueLimitMbpsValue(q) === "10" ? "active" : ""}" data-limit="10">10 MB/s</button>
+        <button type="button" class="day-pill ${queueLimitMbpsValue(q) === "25" ? "active" : ""}" data-limit="25">25 MB/s</button>
+      </div>
+    </div>
     <label class="check"><input type="checkbox" id="qf-auto" ${((q ? q.auto_extract : settings.default_auto_extract) ? "checked" : "")}> Descomprimir ZIP/RAR al terminar</label>
     <label>Carpeta de descompresión</label>
     <div class="row"><input class="field" id="qf-extract" placeholder="Vacío = junto al archivo" value="${esc(q && q.extract_dir ? q.extract_dir : (settings.default_extract_dir || ""))}"><button class="btn ghost" type="button" id="qf-extract-browse">Explorar...</button></div>
@@ -851,11 +930,37 @@ function editQueue(q) {
       <button class="btn ghost" type="button" id="qf-cancel">Cancelar</button>
     </div>
   </form>`;
+  let selectedMode = mode;
+  $("qf-mode").querySelectorAll("[data-mode]").forEach((btn) => {
+    btn.onclick = () => {
+      selectedMode = btn.dataset.mode;
+      $("qf-mode").querySelectorAll("[data-mode]").forEach((item) => item.classList.toggle("active", item === btn));
+      $("qf-schedule").classList.toggle("hidden", selectedMode !== "scheduled");
+    };
+  });
+  $("qf-days").querySelectorAll("[data-day]").forEach((btn) => {
+    btn.onclick = () => btn.classList.toggle("active");
+  });
+  const syncLimitPresets = () => {
+    const raw = ($("qf-limit") && $("qf-limit").value.trim()) || "";
+    const current = raw === "" ? "0" : String(Number(raw));
+    $("qf-limit-presets").querySelectorAll("[data-limit]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.limit === current || (btn.dataset.limit === "0" && (current === "0" || current === "NaN")));
+    });
+  };
+  $("qf-limit-presets").querySelectorAll("[data-limit]").forEach((btn) => {
+    btn.onclick = () => {
+      $("qf-limit").value = btn.dataset.limit === "0" ? "" : btn.dataset.limit;
+      syncLimitPresets();
+    };
+  });
+  $("qf-limit").oninput = syncLimitPresets;
   $("qf-cancel").onclick = () => { slot.innerHTML = ""; };
   $("qf-dest-browse").onclick = () => openPicker("qf-dest", true);
   $("qf-extract-browse").onclick = () => openPicker("qf-extract", true);
   $("queue-form").onsubmit = async (ev) => {
     ev.preventDefault();
+    const selectedDays = [...$("qf-days").querySelectorAll("[data-day].active")].map((btn) => Number(btn.dataset.day));
     const body = {
       name: $("qf-name").value.trim(),
       dest_dir: $("qf-dest").value.trim(),
@@ -863,6 +968,15 @@ function editQueue(q) {
       auto_extract: $("qf-auto").checked,
       extract_dir: $("qf-extract").value.trim() || null,
       delete_archive_after_extract: $("qf-del").checked,
+      start_mode: selectedMode,
+      schedule_start: ($("qf-start") && $("qf-start").value) || "00:00",
+      schedule_end: ($("qf-end") && $("qf-end").value) || "07:00",
+      schedule_days: selectedDays.length ? selectedDays : [1, 2, 3, 4, 5, 6, 7],
+      speed_limit_mbps: (() => {
+        const raw = ($("qf-limit") && $("qf-limit").value.trim()) || "";
+        const mb = Number(raw);
+        return !raw || !Number.isFinite(mb) || mb <= 0 ? 0 : mb;
+      })(),
     };
     try {
       if (q) await api(`/api/v1/queues/${q.id}`, { method: "PATCH", json: body });

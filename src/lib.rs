@@ -23,6 +23,8 @@ pub mod presence;
 pub mod pretranscode;
 pub mod openlist;
 pub mod persist;
+pub mod queue_schedule;
+pub mod rate_limit;
 pub mod recursive;
 pub mod server;
 pub mod sessions;

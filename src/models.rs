@@ -412,6 +412,27 @@ impl DownloadTask {
     }
 }
 
+/// Cuándo arranca una cola al recibir archivos.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueStartMode {
+    #[default]
+    Auto,
+    Manual,
+    Scheduled,
+}
+
+impl QueueStartMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" | "al_recibir" | "receive" => Some(Self::Auto),
+            "manual" => Some(Self::Manual),
+            "scheduled" | "horario" | "schedule" => Some(Self::Scheduled),
+            _ => None,
+        }
+    }
+}
+
 /// Cola de descargas independiente.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadQueue {
@@ -436,6 +457,26 @@ pub struct DownloadQueue {
     pub extract_dir: Option<PathBuf>,
     #[serde(default)]
     pub delete_archive_after_extract: Option<bool>,
+    #[serde(default)]
+    pub start_mode: QueueStartMode,
+    #[serde(default = "crate::queue_schedule::default_schedule_start")]
+    pub schedule_start: String,
+    #[serde(default = "crate::queue_schedule::default_schedule_end")]
+    pub schedule_end: String,
+    #[serde(default = "crate::queue_schedule::default_schedule_days")]
+    pub schedule_days: Vec<u8>,
+    /// El usuario pulsó Pausar durante la ventana activa.
+    #[serde(default)]
+    pub schedule_user_hold: bool,
+    /// El usuario pulsó Continuar fuera de la ventana.
+    #[serde(default)]
+    pub schedule_override: bool,
+    /// Última evaluación del horario: la ventana está abierta.
+    #[serde(default)]
+    pub schedule_window_open: bool,
+    /// Tope de la cola en kbps. `0` = sin límite. 1000 kbps = 1 MB/s.
+    #[serde(default)]
+    pub speed_limit_kbps: u64,
 }
 
 impl DownloadQueue {
@@ -456,7 +497,35 @@ impl DownloadQueue {
             auto_extract: None,
             extract_dir: None,
             delete_archive_after_extract: None,
+            start_mode: QueueStartMode::Auto,
+            schedule_start: crate::queue_schedule::default_schedule_start(),
+            schedule_end: crate::queue_schedule::default_schedule_end(),
+            schedule_days: crate::queue_schedule::default_schedule_days(),
+            schedule_user_hold: false,
+            schedule_override: false,
+            schedule_window_open: false,
+            speed_limit_kbps: 0,
         }
+    }
+
+    pub fn normalize_schedule(&mut self) {
+        self.schedule_start =
+            crate::queue_schedule::normalize_hhmm(&self.schedule_start, "00:00");
+        self.schedule_end = crate::queue_schedule::normalize_hhmm(&self.schedule_end, "07:00");
+        self.schedule_days = crate::queue_schedule::normalize_days(&self.schedule_days);
+        self.speed_limit_kbps = crate::rate_limit::clamp_kbps(self.speed_limit_kbps);
+    }
+
+    pub fn has_unfinished_tasks(&self) -> bool {
+        self.tasks.iter().any(|task| {
+            matches!(
+                task.status,
+                TaskStatus::Pending
+                    | TaskStatus::Resolving
+                    | TaskStatus::Downloading
+                    | TaskStatus::Paused
+            )
+        })
     }
 
     pub fn clamp_parallel(value: usize) -> usize {

@@ -1,4 +1,4 @@
-const CACHE = "kitsudrive-shell-v48";
+const CACHE = "kitsudrive-shell-v51";
 const SHELL = [
   "/",
   "/styles.css",

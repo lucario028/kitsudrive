@@ -7,8 +7,10 @@ use crate::gdrive_oauth::TokenSet;
 use crate::kumoyami::{KumoClient, KumoEndpoints};
 use crate::models::{
     sanitize_relative, AuthMode, ConnectionProfile, DownloadQueue, DownloadTask,
-    ExistingFilePolicy, ExtractStatus, QueuesState, SourceKind, TaskStatus,
+    ExistingFilePolicy, ExtractStatus, QueueStartMode, QueuesState, SourceKind, TaskStatus,
 };
+use crate::queue_schedule::schedule_active_at;
+use crate::rate_limit::{kbps_to_bps, Pace, QueueRateLimiter};
 use crate::openlist::OpenListClient;
 use crate::persist::{self, StorePaths};
 use crate::recursive::QueuedFile;
@@ -57,6 +59,7 @@ struct QueueWorker {
     max_parallel: AtomicU64,
     paused: AtomicBool,
     inflight: Mutex<HashMap<Uuid, Arc<TaskControl>>>,
+    limiter: Arc<QueueRateLimiter>,
 }
 
 struct TaskControl {
@@ -93,6 +96,8 @@ impl DownloadManager {
         };
         manager.spawn_all_workers();
         manager.spawn_extract_loop();
+        manager.apply_queue_schedules();
+        manager.spawn_schedule_loop();
         manager
     }
 
@@ -115,6 +120,8 @@ impl DownloadManager {
 
     pub fn create_queue(&self, mut queue: DownloadQueue) -> Uuid {
         queue.max_parallel = DownloadQueue::clamp_parallel(queue.max_parallel);
+        queue.normalize_schedule();
+        self.apply_start_policy(&mut queue, chrono::Local::now());
         let id = queue.id;
         self.inner.queues.lock().push(queue);
         self.spawn_worker(id);
@@ -134,11 +141,15 @@ impl DownloadManager {
         if let Some(q) = queues.iter_mut().find(|q| q.id == id) {
             f(q);
             q.max_parallel = DownloadQueue::clamp_parallel(q.max_parallel);
+            q.normalize_schedule();
             if let Some(worker) = self.inner.workers.lock().get(&id) {
                 worker
                     .max_parallel
                     .store(q.max_parallel as u64, Ordering::SeqCst);
                 worker.paused.store(q.paused, Ordering::SeqCst);
+                worker
+                    .limiter
+                    .set_limit_bps(kbps_to_bps(q.speed_limit_kbps));
                 worker.notify.notify_waiters();
             }
         }
@@ -159,6 +170,10 @@ impl DownloadManager {
     pub fn pause_queue(&self, id: Uuid) {
         self.update_queue(id, |q| {
             q.paused = true;
+            q.schedule_override = false;
+            if q.start_mode == QueueStartMode::Scheduled && q.schedule_window_open {
+                q.schedule_user_hold = true;
+            }
             for task in &mut q.tasks {
                 if task.status.is_active() || task.status == TaskStatus::Pending {
                     if task.status.is_active() {
@@ -179,8 +194,18 @@ impl DownloadManager {
     }
 
     pub fn resume_queue(&self, id: Uuid) {
+        let outside_window = self
+            .queue(id)
+            .map(|queue| queue.start_mode == QueueStartMode::Scheduled && !queue.schedule_window_open)
+            .unwrap_or(false);
+        self.resume_queue_inner(id, outside_window);
+    }
+
+    fn resume_queue_inner(&self, id: Uuid, schedule_override: bool) {
         self.update_queue(id, |q| {
             q.paused = false;
+            q.schedule_user_hold = false;
+            q.schedule_override = schedule_override;
             for task in &mut q.tasks {
                 if task.status == TaskStatus::Paused {
                     task.status = TaskStatus::Pending;
@@ -302,7 +327,17 @@ impl DownloadManager {
                 task.mime_type = file.mime_type;
                 q.tasks.push(task);
             }
+            if q.start_mode == QueueStartMode::Manual && q.paused {
+                q.paused = true;
+            }
         });
+        if let Some(queue) = self.queue(queue_id) {
+            if queue.start_mode == QueueStartMode::Manual && queue.paused {
+                if let Some(worker) = self.inner.workers.lock().get(&queue_id) {
+                    worker.paused.store(true, Ordering::SeqCst);
+                }
+            }
+        }
         if let Some(worker) = self.inner.workers.lock().get(&queue_id) {
             worker.notify.notify_waiters();
         }
@@ -670,6 +705,145 @@ impl DownloadManager {
         }
     }
 
+    fn spawn_schedule_loop(&self) {
+        let manager = self.clone();
+        self.inner.runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                manager.apply_queue_schedules();
+            }
+        });
+    }
+
+    pub fn apply_queue_schedules(&self) {
+        self.apply_queue_schedules_at(chrono::Local::now());
+    }
+
+    pub fn apply_queue_schedules_at(&self, now: chrono::DateTime<chrono::Local>) {
+        let ids: Vec<Uuid> = self
+            .inner
+            .queues
+            .lock()
+            .iter()
+            .filter(|queue| queue.start_mode == QueueStartMode::Scheduled)
+            .map(|queue| queue.id)
+            .collect();
+        for id in ids {
+            let snapshot = match self.queue(id) {
+                Some(queue) => queue,
+                None => continue,
+            };
+            let active = schedule_active_at(
+                &snapshot.schedule_start,
+                &snapshot.schedule_end,
+                &snapshot.schedule_days,
+                now,
+            );
+            self.update_queue(id, |queue| queue.schedule_window_open = active);
+            let snapshot = match self.queue(id) {
+                Some(queue) => queue,
+                None => continue,
+            };
+            if active {
+                if snapshot.schedule_override {
+                    self.update_queue(id, |queue| queue.schedule_override = false);
+                }
+                if !snapshot.schedule_user_hold && snapshot.paused {
+                    self.resume_queue_inner(id, false);
+                }
+            } else if snapshot.schedule_override {
+                continue;
+            } else {
+                if snapshot.schedule_user_hold {
+                    self.update_queue(id, |queue| queue.schedule_user_hold = false);
+                }
+                if !snapshot.paused {
+                    self.pause_queue_from_schedule(id);
+                }
+            }
+        }
+    }
+
+    fn pause_queue_from_schedule(&self, id: Uuid) {
+        self.update_queue(id, |q| {
+            q.paused = true;
+            q.schedule_override = false;
+            q.schedule_user_hold = false;
+            for task in &mut q.tasks {
+                if task.status.is_active() || task.status == TaskStatus::Pending {
+                    if task.status.is_active() {
+                    } else {
+                        task.status = TaskStatus::Paused;
+                    }
+                }
+            }
+        });
+        if let Some(worker) = self.inner.workers.lock().get(&id).cloned() {
+            worker.paused.store(true, Ordering::SeqCst);
+            for control in worker.inflight.lock().values() {
+                control.pause.store(true, Ordering::SeqCst);
+            }
+            worker.notify.notify_waiters();
+        }
+    }
+
+    fn apply_start_policy(&self, queue: &mut DownloadQueue, now: chrono::DateTime<chrono::Local>) {
+        let _ = self;
+        queue.normalize_schedule();
+        match queue.start_mode {
+            QueueStartMode::Auto => {}
+            QueueStartMode::Manual => {
+                queue.paused = true;
+            }
+            QueueStartMode::Scheduled => {
+                let active = schedule_active_at(
+                    &queue.schedule_start,
+                    &queue.schedule_end,
+                    &queue.schedule_days,
+                    now,
+                );
+                queue.schedule_window_open = active;
+                if !active {
+                    queue.paused = true;
+                }
+            }
+        }
+    }
+
+    fn hold_manual_if_drained(&self, id: Uuid) {
+        let Some(queue) = self.queue(id) else {
+            return;
+        };
+        if queue.start_mode != QueueStartMode::Manual || queue.paused || queue.has_unfinished_tasks()
+        {
+            return;
+        }
+        self.pause_queue(id);
+    }
+
+    pub fn sync_queue_mode(&self, id: Uuid) {
+        let Some(mut queue) = self.queue(id) else {
+            return;
+        };
+        queue.normalize_schedule();
+        match queue.start_mode {
+            QueueStartMode::Auto => {
+                self.update_queue(id, |item| {
+                    item.schedule_user_hold = false;
+                    item.schedule_override = false;
+                });
+            }
+            QueueStartMode::Manual => {
+                if !queue.has_unfinished_tasks() || queue.paused {
+                    self.pause_queue(id);
+                }
+            }
+            QueueStartMode::Scheduled => {
+                self.apply_queue_schedules();
+            }
+        }
+    }
+
     fn spawn_worker(&self, queue_id: Uuid) {
         let mut workers = self.inner.workers.lock();
         if workers.contains_key(&queue_id) {
@@ -689,6 +863,7 @@ impl DownloadManager {
             max_parallel: AtomicU64::new(queue.max_parallel as u64),
             paused: AtomicBool::new(queue.paused),
             inflight: Mutex::new(HashMap::new()),
+            limiter: QueueRateLimiter::new(kbps_to_bps(queue.speed_limit_kbps)),
         });
         workers.insert(queue_id, worker.clone());
         drop(workers);
@@ -799,6 +974,7 @@ impl DownloadManager {
             }
         }
         drop(queues);
+        self.hold_manual_if_drained(queue_id);
         self.persist();
         if let Some(worker) = self.inner.workers.lock().get(&queue_id) {
             worker.inflight.lock().remove(&task.id);
@@ -1031,6 +1207,17 @@ impl DownloadManager {
                 .map_err(|e| format!("Error de escritura: {e}"))?;
             downloaded += chunk.len() as u64;
             window_bytes += chunk.len() as u64;
+            match self.pace_queue(queue_id, chunk.len() as u64, control).await {
+                Pace::Ready => {}
+                Pace::Paused => {
+                    file.flush().await.ok();
+                    return Ok(TaskOutcome::Paused { downloaded });
+                }
+                Pace::Cancelled => {
+                    file.flush().await.ok();
+                    return Ok(TaskOutcome::Cancelled);
+                }
+            }
             let elapsed = window_start.elapsed();
             if elapsed >= Duration::from_millis(400) {
                 let instant = window_bytes as f64 / elapsed.as_secs_f64();
@@ -1280,6 +1467,17 @@ impl DownloadManager {
                 .map_err(|e| format!("Error de escritura: {e}"))?;
             downloaded += chunk.len() as u64;
             window_bytes += chunk.len() as u64;
+            match self.pace_queue(queue_id, chunk.len() as u64, control).await {
+                Pace::Ready => {}
+                Pace::Paused => {
+                    file.flush().await.ok();
+                    return Ok(TaskOutcome::Paused { downloaded });
+                }
+                Pace::Cancelled => {
+                    file.flush().await.ok();
+                    return Ok(TaskOutcome::Cancelled);
+                }
+            }
             let elapsed = window_start.elapsed();
             if elapsed >= Duration::from_millis(400) {
                 let instant = window_bytes as f64 / elapsed.as_secs_f64();
@@ -1312,6 +1510,19 @@ impl DownloadManager {
             ));
         }
         Ok(TaskOutcome::Completed { downloaded })
+    }
+
+    async fn pace_queue(&self, queue_id: Uuid, bytes: u64, control: &TaskControl) -> Pace {
+        let limiter = self
+            .inner
+            .workers
+            .lock()
+            .get(&queue_id)
+            .map(|worker| worker.limiter.clone());
+        let Some(limiter) = limiter else {
+            return Pace::Ready;
+        };
+        limiter.pace(bytes, &control.pause, &control.cancel).await
     }
 
     async fn download_kumo_once(

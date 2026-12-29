@@ -96,6 +96,7 @@ pub fn load_queues(paths: &StorePaths) -> QueuesState {
     let mut state: QueuesState = read_json(&paths.queues_file()).unwrap_or_default();
     for queue in &mut state.queues {
         queue.max_parallel = crate::models::DownloadQueue::clamp_parallel(queue.max_parallel);
+        queue.normalize_schedule();
         for task in &mut queue.tasks {
             if task.status.is_active() {
                 task.status = crate::models::TaskStatus::Pending;

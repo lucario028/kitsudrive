@@ -25,7 +25,16 @@
           "paused": { "type": "boolean" },
           "auto_extract": { "type": "boolean", "nullable": true },
           "extract_dir": { "type": "string", "nullable": true },
-          "delete_archive_after_extract": { "type": "boolean", "nullable": true }
+          "delete_archive_after_extract": { "type": "boolean", "nullable": true },
+          "start_mode": { "type": "string", "enum": ["auto", "manual", "scheduled"] },
+          "schedule_start": { "type": "string" },
+          "schedule_end": { "type": "string" },
+          "schedule_days": { "type": "array", "items": { "type": "integer" } },
+          "schedule_active": { "type": "boolean" },
+          "waiting_for_schedule": { "type": "boolean" },
+          "next_window_label": { "type": "string" },
+          "speed_limit_kbps": { "type": "integer" },
+          "speed_limit_mbps": { "type": "number" }
         }
       }
     }
@@ -322,7 +331,7 @@
       "post": { "summary": "Crear cola", "responses": { "200": { "description": "Cola creada" } } }
     },
     "/api/v1/queues/{id}": {
-      "patch": { "summary": "Editar cola, destino, paralelismo y descompresión", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Cola actualizada" } } },
+      "patch": { "summary": "Editar cola, destino, paralelismo, modo de inicio, horario y límite de velocidad", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Cola actualizada" } } },
       "delete": { "summary": "Eliminar cola", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Eliminada" } } }
     },
     "/api/v1/queues/{id}/pause": { "post": { "summary": "Pausar cola", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Pausada" } } } },
