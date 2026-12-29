@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build metadata
+        id: meta
+        run: |
+          echo "KITSUDRIVE_COMMIT=${GITHUB_SHA}" >> "$GITHUB_ENV"
+          echo "KITSUDRIVE_BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+          echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "release_date=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binary
+        run: cargo build --release --no-default-features --locked
+        env:
+          KITSUDRIVE_COMMIT: ${{ github.sha }}
+          KITSUDRIVE_BUILD_DATE: ${{ env.KITSUDRIVE_BUILD_DATE }}
+
+      - name: Package gzipped binary and checksums
+        run: |
+          mkdir -p dist
+          cp target/release/openlist-descargas dist/openlist-descargas-linux-x86_64
+          gzip -9 -c dist/openlist-descargas-linux-x86_64 > dist/openlist-descargas-linux-x86_64.gz
+          (
+            cd dist
+            sha256sum openlist-descargas-linux-x86_64.gz openlist-descargas-linux-x86_64 > SHA256SUMS.txt
+          )
+          file dist/openlist-descargas-linux-x86_64
+          ldd --version | head -n 1
+
+      - name: Release notes
+        id: notes
+        run: |
+          {
+            echo "commit: ${GITHUB_SHA}"
+            echo
+            echo "kitsuDrive ${GITHUB_SHA::7} · $(date -u +%Y-%m-%d)"
+            echo
+            git log -20 --pretty=format:'- %s'
+          } > dist/RELEASE_NOTES.md
+          echo "notes<<EOF" >> "$GITHUB_OUTPUT"
+          cat dist/RELEASE_NOTES.md >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Publish versioned GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.meta.outputs.release_date }}-${{ steps.meta.outputs.short_sha }}
+          name: kitsuDrive ${{ steps.meta.outputs.short_sha }}
+          body: ${{ steps.notes.outputs.notes }}
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/openlist-descargas-linux-x86_64.gz
+            dist/SHA256SUMS.txt
+
+      - name: Update rolling latest release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: kitsuDrive latest
+          body: ${{ steps.notes.outputs.notes }}
+          make_latest: false
+          fail_on_unmatched_files: true
+          files: |
+            dist/openlist-descargas-linux-x86_64.gz
+            dist/SHA256SUMS.txt

@@ -485,6 +485,20 @@ async fn fs_search(
     let parent = normalize_path(&req.parent);
     let kw = req.keywords.to_lowercase();
     let mut content = Vec::new();
+    for folder in &state.cfg.folders {
+        if folder.path.starts_with(&parent) || parent == "/" {
+            let name = folder.path.rsplit('/').next().unwrap_or("");
+            if name.to_lowercase().contains(&kw) {
+                content.push(json!({
+                    "parent": parent_of(&folder.path),
+                    "name": name,
+                    "is_dir": true,
+                    "size": 0,
+                    "type": 1
+                }));
+            }
+        }
+    }
     for file in &state.cfg.files {
         if file.path.starts_with(&parent) || parent == "/" {
             let name = file.path.rsplit('/').next().unwrap_or("");

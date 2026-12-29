@@ -6,6 +6,8 @@ import sys
 import time
 from playwright.sync_api import sync_playwright
 
+from ensure_profile import ensure_profile
+
 BASE = sys.argv[1]
 TOKEN = sys.argv[2]
 NAS = sys.argv[3]
@@ -38,6 +40,7 @@ def open_app(browser, width, height):
     if last_error:
         raise last_error
     page.wait_for_selector("#app:not(.hidden)", timeout=15000)
+    ensure_profile(page)
     return context, page
 
 
@@ -100,8 +103,9 @@ def main():
         page.evaluate("() => setTab('historial')")
         page.wait_for_selector("#historial-panel")
         hist = page.locator("#tab-historial").inner_text()
-        assert "Continuar donde te quedaste" in hist or "Todavía no hay un punto" in hist, hist
-        assert "Carpetas y videos recientes" in hist, hist
+        assert "Continuar viendo" in hist, hist
+        assert "Todavía no hay un punto" in hist or "Continuar" in hist, hist
+        assert "Recientes" in hist, hist
         page.evaluate("() => { setTab('nas'); return openNas(''); }")
         page.wait_for_selector(".drive-card")
         assert_menu_visible(page, "móvil")

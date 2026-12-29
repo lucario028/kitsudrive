@@ -74,15 +74,19 @@ const state = {
   castName: "",
   castDevices: [],
   castStatus: null,
-  drives: { source: "openlist", path: "/", mode: "files", entries: [], selected: new Set(), crumbs: [{ path: "/", name: "Inicio" }], browseError: "", query: "", link: "" },
+  drives: { source: "openlist", path: "/", mode: "files", entries: [], folderEntries: [], searchEntries: [], selected: new Set(), crumbs: [{ path: "/", name: "Inicio" }], browseError: "", query: "", link: "", searchOpen: false, searchTimer: null },
   cloudLevel: "providers",
   cloudEdit: "",
   cloudAccountId: "",
   cloudAdding: false,
   cloudEditReturn: "providers",
+  cloudPlace: null,
+  cloudScroll: 0,
   nasNav: { stack: [""], index: 0 },
   queueDetailId: "",
   queueDetailTab: "resumen",
+  queueDetailPath: "",
+  queueEdit: "",
   queueSpeed: {},
   activityDetail: null,
   castPick: "",
@@ -98,6 +102,9 @@ const state = {
   settings: null,
   passwords: [],
   poll: null,
+  updateInfo: null,
+  updateBusy: false,
+  updateStatus: "",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -188,6 +195,16 @@ function setTab(tab, fromHistory) {
     closeSystemStatus(false);
     closeLiveUsers(false);
   }
+  if (tab !== "colas") state.queueEdit = "";
+  if (tab !== "nas") {
+    state.nasSelected = new Set();
+    state.nasSelecting = false;
+    if ($("select-bar")) $("select-bar").classList.add("hidden");
+    const topbar = document.querySelector(".topbar");
+    if (topbar) topbar.classList.remove("hidden");
+  }
+  if (state.tab === "drives" && tab !== "drives") rememberCloudPlace();
+  if (tab === "drives" && state.tab !== "drives") restoreCloudPlace();
   state.tab = tab;
   document.querySelectorAll(".tab").forEach((el) => el.classList.toggle("active", el.id === `tab-${tab}`));
   document.querySelectorAll(".nav-btn").forEach((el) => el.classList.toggle("active", el.dataset.tab === tab));
@@ -199,6 +216,8 @@ function setTab(tab, fromHistory) {
   if ($("cloud-search-btn")) $("cloud-search-btn").classList.toggle("hidden", !cloudBrowse);
   if ($("cloud-link-btn")) $("cloud-link-btn").classList.toggle("hidden", !cloudBrowse);
   render();
+  if (tab === "drives") restoreCloudScroll();
+  if (tab !== "drives") syncDriveSelectBar();
   sendPresenceHeartbeat();
   if (tab === "historial") {
     refreshUserHistory().then(() => {
@@ -267,6 +286,7 @@ async function boot() {
   });
   bindSubtitleStyleControls();
   bindShellControls();
+  bindProfileGate();
   detectTvMode();
   hardenPlayerVideo();
   applySubtitleStyle();
@@ -357,6 +377,10 @@ async function boot() {
   });
   $("extract-cancel").addEventListener("click", closeExtract);
   $("extract-form").addEventListener("submit", submitExtract);
+  if ($("download-cancel")) $("download-cancel").addEventListener("click", closeCloudDownload);
+  if ($("download-cancel-btn")) $("download-cancel-btn").addEventListener("click", closeCloudDownload);
+  if ($("download-form")) $("download-form").addEventListener("submit", submitCloudDownload);
+  if ($("download-queue")) $("download-queue").addEventListener("change", updateDownloadSpace);
   $("extract-subfolder").addEventListener("change", () => {
     setExtractCreateSubfolderPref($("extract-subfolder").checked);
   });
@@ -435,15 +459,7 @@ async function refreshQueues(silent) {
     state.queues = (await api("/api/v1/queues")).queues || [];
     recordQueueSpeeds();
     if (state.tab === "colas") renderQueueList();
-    if (state.tab === "drives") {
-      const select = $("drive-queue");
-      if (select) {
-        const current = select.value;
-        select.innerHTML = (state.queues || []).map((q) => `<option value="${q.id}">${esc(q.name)}</option>`).join("");
-        if (current) select.value = current;
-      }
-      updateDriveSpace();
-    }
+    if (state.tab === "drives") syncDriveSelectBar();
   } catch (err) {
     if (!silent) toast(err.message);
   }
@@ -650,6 +666,10 @@ function recordQueueSpeeds() {
 
 function renderQueues() {
   const root = $("tab-colas");
+  if (state.queueEdit) {
+    renderQueueEditor();
+    return;
+  }
   if (state.queueDetailId) {
     renderQueueDetail();
     return;
@@ -659,7 +679,6 @@ function renderQueues() {
       <h2>Descargas</h2>
       <button class="btn" id="new-queue">Nueva cola</button>
     </div>
-    <div id="queue-form-slot"></div>
     <div class="stack" id="queue-list"></div>
   `;
   $("new-queue").onclick = () => editQueue(null);
@@ -667,6 +686,7 @@ function renderQueues() {
 }
 
 function renderQueueList() {
+  if (state.queueEdit) return;
   if (state.queueDetailId) {
     renderQueueDetail();
     return;
@@ -749,12 +769,130 @@ function queueCard(q) {
   </article>`;
 }
 
+function queueTaskRel(task) {
+  return String((task && (task.relative_path || task.file_name)) || "").replace(/^\/+/, "");
+}
+
+function queueFolderStats(tasks) {
+  const list = tasks || [];
+  const size = list.reduce((sum, task) => sum + (Number(task.size) || 0), 0);
+  const downloaded = list.reduce((sum, task) => sum + (Number(task.downloaded) || 0), 0);
+  const active = list.find((task) => task.status === "downloading" || task.status === "resolving");
+  const failed = list.find((task) => task.status === "failed");
+  const pending = list.find((task) => task.status === "pending" || task.status === "paused");
+  const status = active || failed || pending || list[0] || {};
+  return {
+    count: list.length,
+    size,
+    downloaded,
+    status_label: status.status_label || "",
+  };
+}
+
+function queueListLevel(tasks, prefix) {
+  const clean = String(prefix || "").replace(/^\/+|\/+$/g, "");
+  const base = clean ? `${clean}/` : "";
+  const folders = new Map();
+  const files = [];
+  (tasks || []).forEach((task) => {
+    const rel = queueTaskRel(task);
+    if (!rel) return;
+    if (clean && rel !== clean && !rel.startsWith(base)) return;
+    const rest = clean ? rel.slice(base.length) : rel;
+    if (!rest) return;
+    const slash = rest.indexOf("/");
+    if (slash >= 0) {
+      const name = rest.slice(0, slash);
+      const path = clean ? `${clean}/${name}` : name;
+      if (!folders.has(path)) folders.set(path, { name, path, tasks: [] });
+      folders.get(path).tasks.push(task);
+    } else {
+      files.push(task);
+    }
+  });
+  return {
+    folders: [...folders.values()].sort((a, b) => a.name.localeCompare(b.name, "es")),
+    files: files.sort((a, b) => queueTaskRel(a).localeCompare(queueTaskRel(b), "es")),
+  };
+}
+
+function queueFolderRow(folder) {
+  const stats = queueFolderStats(folder.tasks);
+  const filesLabel = stats.count === 1 ? "1 archivo" : `${stats.count} archivos`;
+  return `<button type="button" class="queue-folder-row" data-qfolder="${esc(folder.path)}">
+    <span class="file-icon" aria-hidden="true"><span class="material-symbols-rounded">folder</span></span>
+    <span class="queue-file-copy">
+      <strong class="file-name">${esc(folder.name)}</strong>
+      <span class="muted">${filesLabel} · ${fmtBytes(stats.downloaded)} / ${fmtBytes(stats.size)}${stats.status_label ? " · " + esc(stats.status_label) : ""}</span>
+      ${bar(stats.downloaded, stats.size)}
+    </span>
+    <span class="material-symbols-rounded queue-folder-go">chevron_right</span>
+  </button>`;
+}
+
+function queueFileRow(task) {
+  const remaining = Math.max(0, (task.size || 0) - (task.downloaded || 0));
+  const extract = task.extract_label ? `<div class="${task.extract_status === "needs_password" || task.extract_status === "failed" ? "error" : "muted"}">${esc(task.extract_label)}${task.extract_error && task.extract_status !== "needs_password" ? " · " + esc(task.extract_error) : ""}</div>` : "";
+  const retryExtract = (task.extract_status === "needs_password" || task.extract_status === "failed")
+    ? `<button type="button" class="icon-btn" data-extract="${task.id}" aria-label="Reintentar descompresión"><span class="material-symbols-rounded">folder_zip</span></button>` : "";
+  return `<div class="queue-file-row">
+    <span class="file-icon" aria-hidden="true"><span class="material-symbols-rounded">${mediaKind(task.file_name) === "video" ? "movie" : "draft"}</span></span>
+    <div class="queue-file-copy">
+      <strong class="file-name">${esc(task.file_name)}</strong>
+      <div class="muted">${esc(task.status_label)} · ${fmtBytes(task.downloaded)} / ${fmtBytes(task.size)}${task.speed_bps ? ` · ${fmtSpeed(task.speed_bps)} · ETA ${fmtEta(remaining, task.speed_bps)}` : ""}</div>
+      ${bar(task.downloaded, task.size)}
+      ${task.error ? `<div class="error">${esc(task.error)}</div>` : ""}
+      ${extract}
+    </div>
+    <div class="queue-file-actions">
+      ${retryExtract}
+      <button type="button" class="icon-btn" data-del-task="${task.id}" aria-label="Quitar"><span class="material-symbols-rounded">close</span></button>
+    </div>
+  </div>`;
+}
+
+function queueListHtml(q) {
+  const path = state.queueDetailPath || "";
+  const level = queueListLevel(q.tasks || [], path);
+  const crumbs = path ? path.split("/").filter(Boolean) : [];
+  const crumbHtml = crumbs.map((part, index) => {
+    const target = crumbs.slice(0, index + 1).join("/");
+    return `<button type="button" data-qpath="${esc(target)}">${esc(part)}</button>`;
+  }).join(`<span>›</span>`);
+  const rows = [
+    ...level.folders.map(queueFolderRow),
+    ...level.files.map(queueFileRow),
+  ].join("") || `<div class="muted">Sin tareas en esta carpeta</div>`;
+  return `
+    <div class="row">
+      <button type="button" class="btn small ghost" id="queue-retry">Reintentar</button>
+    </div>
+    ${path ? `<div class="queue-list-nav">
+      <button type="button" class="icon-btn" id="queue-list-up" aria-label="Subir"><span class="material-symbols-rounded">arrow_back</span></button>
+      <div class="crumbs"><button type="button" data-qpath="">Cola</button><span>›</span>${crumbHtml}</div>
+    </div>` : ""}
+    <div class="queue-list">${rows}</div>`;
+}
+
+function closeQueueDetail() {
+  state.queueDetailId = "";
+  state.queueDetailTab = "resumen";
+  state.queueDetailPath = "";
+  renderQueues();
+}
+
+function queueDetailGoUp() {
+  const parts = String(state.queueDetailPath || "").split("/").filter(Boolean);
+  parts.pop();
+  state.queueDetailPath = parts.join("/");
+  renderQueueDetail();
+}
+
 function renderQueueDetail() {
   const root = $("tab-colas");
   const q = (state.queues || []).find((item) => item.id === state.queueDetailId);
   if (!q) {
-    state.queueDetailId = "";
-    renderQueues();
+    closeQueueDetail();
     return;
   }
   const remaining = Math.max(0, (q.total_bytes || 0) - (q.downloaded_bytes || 0));
@@ -763,7 +901,7 @@ function renderQueueDetail() {
   const tab = state.queueDetailTab === "cola" ? "cola" : "resumen";
   const samples = state.queueSpeed[q.id] || [];
   root.innerHTML = `
-    <div class="job-detail-screen" data-qid="${q.id}">
+    <div class="job-detail-screen">
       <div class="row">
         <button type="button" class="icon-btn" id="queue-detail-back" aria-label="Volver"><span class="material-symbols-rounded">arrow_back</span></button>
         <h2 style="flex:1;margin:0">${esc(q.name)}</h2>
@@ -782,21 +920,46 @@ function renderQueueDetail() {
           <div class="row"><button type="button" class="btn small" data-act="toggle">${queueToggleLabel(q)}</button></div>
           <div class="muted">Disco: libre ${fmtBytes(disk.free_bytes)} de ${fmtBytes(disk.total_bytes)}${disk.summary ? " · " + esc(disk.summary) : ""}</div>
           ${bar(used, disk.total_bytes, disk.level)}
-        </div>` : `
-        <div class="row">
-          <button type="button" class="btn small ghost" id="queue-retry">Reintentar</button>
-        </div>
-        <div class="list">${(q.tasks || []).map(taskRow).join("") || `<div class="muted">Sin tareas</div>`}</div>`}
+        </div>` : queueListHtml(q)}
     </div>`;
-  $("queue-detail-back").onclick = () => { state.queueDetailId = ""; renderQueues(); };
+  $("queue-detail-back").onclick = () => {
+    if (tab === "cola" && state.queueDetailPath) {
+      queueDetailGoUp();
+      return;
+    }
+    closeQueueDetail();
+  };
   root.querySelectorAll("[data-qtab]").forEach((btn) => {
-    btn.onclick = () => { state.queueDetailTab = btn.dataset.qtab; renderQueueDetail(); };
+    btn.onclick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      state.queueDetailTab = btn.dataset.qtab === "cola" ? "cola" : "resumen";
+      renderQueueDetail();
+    };
   });
+  const toggle = root.querySelector('[data-act="toggle"]');
+  if (toggle) toggle.onclick = async () => {
+    await api(`/api/v1/queues/${q.id}/${q.paused ? "resume" : "pause"}`, { method: "POST" });
+    refreshQueues();
+  };
   if ($("queue-retry")) $("queue-retry").onclick = async () => {
     await api(`/api/v1/queues/${q.id}/retry`, { method: "POST" });
     refreshQueues();
   };
-  bindQueue(q);
+  if ($("queue-list-up")) $("queue-list-up").onclick = queueDetailGoUp;
+  root.querySelectorAll("[data-qfolder]").forEach((btn) => {
+    btn.onclick = () => {
+      state.queueDetailTab = "cola";
+      state.queueDetailPath = btn.dataset.qfolder;
+      renderQueueDetail();
+    };
+  });
+  root.querySelectorAll("[data-qpath]").forEach((btn) => {
+    btn.onclick = () => {
+      state.queueDetailPath = btn.dataset.qpath || "";
+      renderQueueDetail();
+    };
+  });
   root.querySelectorAll("[data-del-task]").forEach((btn) => {
     btn.onclick = async () => {
       await api(`/api/v1/queues/${q.id}/tasks/${btn.dataset.delTask}`, { method: "DELETE" });
@@ -838,6 +1001,7 @@ function bindQueue(q) {
     if (ev.target.closest("[data-act], [data-del-task], [data-extract]")) return;
     state.queueDetailId = q.id;
     state.queueDetailTab = "resumen";
+    state.queueDetailPath = "";
     renderQueues();
   };
   const toggle = card.querySelector('[data-act="toggle"]');
@@ -882,52 +1046,83 @@ function bindQueue(q) {
   });
 }
 
+function closeQueueEditor() {
+  state.queueEdit = "";
+  renderQueues();
+}
+
 function editQueue(q) {
+  state.queueDetailId = "";
+  state.queueEdit = q && q.id ? q.id : "new";
+  renderQueues();
+}
+
+function renderQueueEditor() {
+  const root = $("tab-colas");
+  const q = state.queueEdit && state.queueEdit !== "new"
+    ? (state.queues || []).find((item) => item.id === state.queueEdit)
+    : null;
+  if (state.queueEdit !== "new" && !q) {
+    state.queueEdit = "";
+    renderQueues();
+    return;
+  }
   const settings = state.settings || {};
-  const slot = $("queue-form-slot");
   const mode = (q && q.start_mode) || "auto";
   const days = new Set((q && q.schedule_days && q.schedule_days.length ? q.schedule_days : [1, 2, 3, 4, 5, 6, 7]).map(Number));
   const dayButtons = [["L", 1], ["M", 2], ["X", 3], ["J", 4], ["V", 5], ["S", 6], ["D", 7]]
     .map(([label, day]) => `<button type="button" class="day-pill ${days.has(day) ? "active" : ""}" data-day="${day}">${label}</button>`)
     .join("");
-  slot.innerHTML = `<form class="card" id="queue-form">
-    <h3>${q ? "Editar cola" : "Nueva cola"}</h3>
-    <label>Nombre<input class="field" id="qf-name" value="${esc(q ? q.name : "Cola principal")}"></label>
-    <label>Carpeta de destino</label>
-    <div class="row"><input class="field" id="qf-dest" value="${esc(q ? q.dest_dir : (settings.default_download_dir || "/srv/hdds"))}"><button class="btn ghost" type="button" id="qf-dest-browse">Explorar...</button></div>
-    <label>Descargas paralelas<input class="field" id="qf-parallel" type="number" min="1" max="32" value="${q ? q.max_parallel : (settings.default_parallel || 3)}"></label>
-    <div class="queue-mode-field">
-      <span>Inicio de descargas</span>
-      <div class="segment" id="qf-mode" role="group" aria-label="Modo de la cola">
-        <button type="button" data-mode="auto" class="${mode === "auto" ? "active" : ""}">Al recibir</button>
-        <button type="button" data-mode="manual" class="${mode === "manual" ? "active" : ""}">Manual</button>
-        <button type="button" data-mode="scheduled" class="${mode === "scheduled" ? "active" : ""}">Horario</button>
-      </div>
+  root.innerHTML = `<form class="queue-edit-screen" id="queue-form">
+    <div class="queue-edit-bar">
+      <button type="button" class="icon-btn" id="qf-back" aria-label="Volver"><span class="material-symbols-rounded">arrow_back</span></button>
+      <h2>${q ? "Editar cola" : "Nueva cola"}</h2>
     </div>
-    <div id="qf-schedule" class="${mode === "scheduled" ? "" : "hidden"}">
-      <div class="schedule-times">
-        <label>Inicio<input class="field" id="qf-start" type="time" value="${esc((q && q.schedule_start) || "00:00")}"></label>
-        <label>Fin<input class="field" id="qf-end" type="time" value="${esc((q && q.schedule_end) || "07:00")}"></label>
+    <section class="card queue-edit-section">
+      <h3>General</h3>
+      <label>Nombre<input class="field" id="qf-name" value="${esc(q ? q.name : "Cola principal")}"></label>
+      <label>Carpeta de destino</label>
+      <div class="row"><input class="field" id="qf-dest" value="${esc(q ? q.dest_dir : (settings.default_download_dir || "/srv/hdds"))}"><button class="btn ghost" type="button" id="qf-dest-browse">Explorar...</button></div>
+      <label>Descargas paralelas<input class="field" id="qf-parallel" type="number" min="1" max="32" value="${q ? q.max_parallel : (settings.default_parallel || 3)}"></label>
+    </section>
+    <section class="card queue-edit-section">
+      <h3>Programación y velocidad</h3>
+      <div class="queue-mode-field">
+        <span>Inicio de descargas</span>
+        <div class="segment" id="qf-mode" role="group" aria-label="Modo de la cola">
+          <button type="button" data-mode="auto" class="${mode === "auto" ? "active" : ""}">Al recibir</button>
+          <button type="button" data-mode="manual" class="${mode === "manual" ? "active" : ""}">Manual</button>
+          <button type="button" data-mode="scheduled" class="${mode === "scheduled" ? "active" : ""}">Horario</button>
+        </div>
       </div>
-      <div class="day-pills" id="qf-days" aria-label="Días">${dayButtons}</div>
-    </div>
-    <div class="queue-mode-field">
-      <label>Límite de velocidad (MB/s)<input class="field" id="qf-limit" type="number" min="0" step="0.1" inputmode="decimal" placeholder="Sin límite" value="${esc(queueLimitMbpsValue(q))}"></label>
-      <div class="limit-presets" id="qf-limit-presets">
-        <button type="button" class="day-pill ${!queueLimitLabel(q) ? "active" : ""}" data-limit="0">Sin límite</button>
-        <button type="button" class="day-pill ${queueLimitMbpsValue(q) === "1" ? "active" : ""}" data-limit="1">1 MB/s</button>
-        <button type="button" class="day-pill ${queueLimitMbpsValue(q) === "5" ? "active" : ""}" data-limit="5">5 MB/s</button>
-        <button type="button" class="day-pill ${queueLimitMbpsValue(q) === "10" ? "active" : ""}" data-limit="10">10 MB/s</button>
-        <button type="button" class="day-pill ${queueLimitMbpsValue(q) === "25" ? "active" : ""}" data-limit="25">25 MB/s</button>
+      <div id="qf-schedule" class="${mode === "scheduled" ? "" : "hidden"}">
+        <div class="schedule-times">
+          <label>Inicio<input class="field" id="qf-start" type="time" value="${esc((q && q.schedule_start) || "00:00")}"></label>
+          <label>Fin<input class="field" id="qf-end" type="time" value="${esc((q && q.schedule_end) || "07:00")}"></label>
+        </div>
+        <div class="day-pills" id="qf-days" aria-label="Días">${dayButtons}</div>
       </div>
-    </div>
-    <label class="check"><input type="checkbox" id="qf-auto" ${((q ? q.auto_extract : settings.default_auto_extract) ? "checked" : "")}> Descomprimir ZIP/RAR al terminar</label>
-    <label>Carpeta de descompresión</label>
-    <div class="row"><input class="field" id="qf-extract" placeholder="Vacío = junto al archivo" value="${esc(q && q.extract_dir ? q.extract_dir : (settings.default_extract_dir || ""))}"><button class="btn ghost" type="button" id="qf-extract-browse">Explorar...</button></div>
-    <label class="check"><input type="checkbox" id="qf-del" ${((q ? q.delete_archive_after_extract : settings.default_delete_archive_after_extract) ? "checked" : "")}> Borrar el comprimido después</label>
-    <div class="row">
-      <button class="btn" type="submit">Guardar</button>
+      <div class="queue-mode-field">
+        <label>Límite de velocidad (MB/s)<input class="field" id="qf-limit" type="number" min="0" step="0.1" inputmode="decimal" placeholder="Sin límite" value="${esc(queueLimitMbpsValue(q))}"></label>
+        <div class="limit-presets" id="qf-limit-presets">
+          <button type="button" class="day-pill ${!queueLimitLabel(q) ? "active" : ""}" data-limit="0">Sin límite</button>
+          <button type="button" class="day-pill ${queueLimitMbpsValue(q) === "1" ? "active" : ""}" data-limit="1">1 MB/s</button>
+          <button type="button" class="day-pill ${queueLimitMbpsValue(q) === "5" ? "active" : ""}" data-limit="5">5 MB/s</button>
+          <button type="button" class="day-pill ${queueLimitMbpsValue(q) === "10" ? "active" : ""}" data-limit="10">10 MB/s</button>
+          <button type="button" class="day-pill ${queueLimitMbpsValue(q) === "25" ? "active" : ""}" data-limit="25">25 MB/s</button>
+        </div>
+      </div>
+    </section>
+    <section class="card queue-edit-section">
+      <h3>Descompresión automática</h3>
+      <label class="check"><input type="checkbox" id="qf-auto" ${((q ? q.auto_extract : settings.default_auto_extract) ? "checked" : "")}> Descomprimir ZIP/RAR al terminar</label>
+      <label>Carpeta de descompresión</label>
+      <div class="row"><input class="field" id="qf-extract" placeholder="Vacío = junto al archivo" value="${esc(q && q.extract_dir ? q.extract_dir : (settings.default_extract_dir || ""))}"><button class="btn ghost" type="button" id="qf-extract-browse">Explorar...</button></div>
+      <label class="check"><input type="checkbox" id="qf-del" ${((q ? q.delete_archive_after_extract : settings.default_delete_archive_after_extract) ? "checked" : "")}> Borrar el comprimido después</label>
+    </section>
+    <div class="queue-edit-footer">
       <button class="btn ghost" type="button" id="qf-cancel">Cancelar</button>
+      <button class="btn" type="submit">${q ? "Guardar cambios" : "Crear cola"}</button>
     </div>
   </form>`;
   let selectedMode = mode;
@@ -955,7 +1150,8 @@ function editQueue(q) {
     };
   });
   $("qf-limit").oninput = syncLimitPresets;
-  $("qf-cancel").onclick = () => { slot.innerHTML = ""; };
+  $("qf-back").onclick = closeQueueEditor;
+  $("qf-cancel").onclick = closeQueueEditor;
   $("qf-dest-browse").onclick = () => openPicker("qf-dest", true);
   $("qf-extract-browse").onclick = () => openPicker("qf-extract", true);
   $("queue-form").onsubmit = async (ev) => {
@@ -981,8 +1177,9 @@ function editQueue(q) {
     try {
       if (q) await api(`/api/v1/queues/${q.id}`, { method: "PATCH", json: body });
       else await api("/api/v1/queues", { method: "POST", json: body });
-      slot.innerHTML = "";
+      state.queueEdit = "";
       await refreshQueues();
+      renderQueues();
     } catch (err) {
       toast(err.message);
     }
@@ -1521,12 +1718,17 @@ function selectedArchives() {
   return archives;
 }
 
+function selectCountLabel(count) {
+  if (window.innerWidth <= 640) return count === 1 ? "1 sel." : `${count} sel.`;
+  return `${count} seleccionado${count === 1 ? "" : "s"}`;
+}
+
 function renderBulkBar() {
   const count = state.nasSelected.size;
   const selecting = state.nasSelecting || count > 0;
   $("select-bar").classList.toggle("hidden", !selecting);
-  document.querySelector(".topbar").classList.toggle("hidden", selecting && window.innerWidth < 600);
-  if ($("select-count")) $("select-count").textContent = `${count} seleccionado${count === 1 ? "" : "s"}`;
+  document.querySelector(".topbar").classList.toggle("hidden", selecting && window.innerWidth <= 640);
+  if ($("select-count")) $("select-count").textContent = selectCountLabel(count);
   if ($("select-rename")) $("select-rename").disabled = count !== 1;
   if ($("select-extract")) $("select-extract").classList.toggle("hidden", !selectedArchives().length);
   const bar = $("nas-bulk");
@@ -1571,7 +1773,7 @@ function fileRowHtml(e) {
     <span class="col-size muted">${e.is_dir ? "—" : fmtBytes(e.size)}</span>
     <span class="col-mod muted">${formatModified(e.modified)}</span>
     <span class="col-type muted">${esc(fileKindLabel(e))}</span>
-    ${offline ? "<span></span>" : `<button type="button" class="icon-btn" data-more="${esc(e.path)}" data-name="${esc(e.name)}" aria-label="Acciones"><span class="material-symbols-rounded">more_vert</span></button>`}
+    ${offline ? "<span></span>" : `<span class="file-actions"><button type="button" class="icon-btn" data-more="${esc(e.path)}" data-name="${esc(e.name)}" aria-label="Acciones"><span class="material-symbols-rounded">more_vert</span></button></span>`}
   </div>`;
 }
 
@@ -4184,7 +4386,9 @@ async function pollPair(deviceId) {
       localStorage.setItem(TOKEN_KEY, state.token);
       $("gate-error").hidden = true;
       showApp();
+      ensureHistorySentinel();
       await refreshAll();
+      try { await startUserSession(); } catch (_) {}
       startPoll();
       return;
     }
@@ -4304,16 +4508,19 @@ function renderDrives() {
   if (state.cloudEdit) {
     root.innerHTML = cloudConfigHtml(state.cloudEdit);
     bindCloudConfig(state.cloudEdit);
+    syncDriveSelectBar();
     return;
   }
   if (state.cloudLevel === "accounts") {
     renderCloudAccounts(root);
+    syncDriveSelectBar();
     return;
   }
   if (state.cloudLevel === "browse") {
     renderCloudBrowse(root);
     return;
   }
+  syncDriveSelectBar();
   root.innerHTML = `
     <h2>Unidades remotas</h2>
     <div class="grid-2">
@@ -4362,6 +4569,46 @@ function cloudHomeLevel(source) {
   return providerAccounts(source).length > 1 ? "accounts" : "providers";
 }
 
+function rememberCloudPlace() {
+  if (state.cloudLevel !== "browse" || !state.drives.source) return;
+  state.cloudScroll = window.scrollY || 0;
+  state.cloudPlace = {
+    source: state.drives.source,
+    accountId: state.cloudAccountId || "",
+    path: state.drives.path,
+    crumbs: (state.drives.crumbs || []).map((crumb) => ({ path: crumb.path, name: crumb.name })),
+    mode: state.drives.mode || "files",
+    scroll: state.cloudScroll,
+  };
+}
+
+function restoreCloudPlace() {
+  const place = state.cloudPlace;
+  if (!place || !place.source) return;
+  state.drives.source = place.source;
+  state.cloudAccountId = place.accountId || "";
+  state.drives.path = place.path;
+  state.drives.crumbs = (place.crumbs || []).map((crumb) => ({ path: crumb.path, name: crumb.name }));
+  state.drives.mode = place.mode || "files";
+  state.cloudLevel = "browse";
+  state.cloudScroll = place.scroll || 0;
+  if (!(state.drives.folderEntries || []).length && place.path) {
+    const crumb = (state.drives.crumbs || []).slice(-1)[0] || {};
+    browseDrive(place.path, crumb.name || "", true);
+  }
+}
+
+function restoreCloudScroll() {
+  const y = state.cloudScroll || 0;
+  requestAnimationFrame(() => window.scrollTo(0, y));
+}
+
+function leaveCloudBrowse(level) {
+  state.cloudLevel = level;
+  state.cloudPlace = null;
+  state.cloudScroll = 0;
+}
+
 function startCloudEdit(source, accountId, adding, returnLevel) {
   state.drives.source = source;
   state.cloudEdit = source;
@@ -4396,7 +4643,7 @@ function renderCloudAccounts(root) {
       </article>`).join("") || `<div class="card muted">No hay cuentas conectadas. Pulsa + para agregar una.</div>`}
     </div>
   `;
-  $("cloud-back").onclick = () => { state.cloudLevel = "providers"; renderDrives(); };
+  $("cloud-back").onclick = () => { leaveCloudBrowse("providers"); renderDrives(); };
   $("cloud-add").onclick = () => startCloudEdit(source, "", true, "accounts");
   root.querySelectorAll("[data-cloud-account]").forEach((btn) => {
     btn.onclick = () => openCloudAccount(source, btn.dataset.cloudAccount);
@@ -4480,7 +4727,7 @@ async function openCloudAccount(source, accountId) {
       await api(`/api/v1/providers/${source}/accounts/${encodeURIComponent(account.id)}/activate`, { method: "POST" });
       await refreshProviders();
     } catch (err) {
-      state.cloudLevel = cloudHomeLevel(source);
+      leaveCloudBrowse(cloudHomeLevel(source));
       toast(err.message);
       renderDrives();
       return;
@@ -4489,11 +4736,15 @@ async function openCloudAccount(source, accountId) {
   if (source === "google_drive") {
     state.drives.path = "roots";
     state.drives.crumbs = [{ path: "roots", name: "Google Drive" }];
-    state.drives.entries = [
+    state.drives.folderEntries = [
       { name: "Mi unidad", path: "my_drive", is_dir: true, size: 0 },
       { name: "Compartidos conmigo", path: "shared_with_me", is_dir: true, size: 0 },
       { name: "Unidades compartidas", path: "shared_drives", is_dir: true, size: 0 },
     ];
+    state.drives.entries = state.drives.folderEntries;
+    state.drives.searchEntries = [];
+    state.drives.query = "";
+    state.drives.searchOpen = false;
     renderDrives();
     return;
   }
@@ -4510,7 +4761,7 @@ async function deleteCloudAccount(source, accountId) {
     else await api("/api/v1/providers/openlist/connect", { method: "POST", json: { base_url: "", username: "", password: "" } });
     await refreshProviders();
     state.cloudAccountId = "";
-    state.cloudLevel = providerAccounts(source).length > 1 ? "accounts" : "providers";
+    leaveCloudBrowse(providerAccounts(source).length > 1 ? "accounts" : "providers");
     renderDrives();
   } catch (err) {
     toast(err.message);
@@ -4528,13 +4779,8 @@ function renderCloudBrowse(root) {
       <button type="button" class="icon-btn drive-menu-btn" id="cloud-browse-menu" aria-label="Acciones de la cuenta" title="Más"><span class="material-symbols-rounded">more_vert</span></button>
     </div>
     <div class="error" id="drive-error">${esc(d.browseError || "")}</div>
+    <input class="field ${d.searchOpen || d.query ? "" : "hidden"}" id="drive-search" placeholder="Buscar en esta carpeta y en la cuenta" value="${esc(d.query || "")}">
     <div id="drive-list" class="${view === "grid" ? "file-grid" : "file-table"}"></div>
-    <div class="row" style="margin-top:10px">
-      <select id="drive-queue"></select>
-      <button class="btn" id="drive-send">Descargar</button>
-    </div>
-    <div class="muted" id="drive-space"></div>
-    <input class="field hidden" id="drive-search" value="${esc(d.query || "")}">
     <input class="field hidden" id="drive-link" value="${esc(d.link || "")}">
   `;
   $("cloud-browse-back").onclick = () => {
@@ -4548,7 +4794,7 @@ function renderCloudBrowse(root) {
       browseDrive(crumb.path, crumb.name, true);
       return;
     }
-    state.cloudLevel = cloudHomeLevel(d.source);
+    leaveCloudBrowse(cloudHomeLevel(d.source));
     renderDrives();
   };
   $("cloud-browse-menu").onclick = () => {
@@ -4570,8 +4816,52 @@ function renderCloudBrowse(root) {
       else browseDrive(crumb.path, crumb.name, true);
     };
   });
+  if ($("drive-search")) {
+    $("drive-search").oninput = () => {
+      d.query = $("drive-search").value;
+      applyLocalCloudFilter();
+      scheduleCloudSearch();
+    };
+  }
+  d.entries = visibleCloudEntries();
+  paintCloudList();
+}
+
+function foldCloudSearch(text) {
+  return String(text || "").normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+}
+
+function cloudNameMatches(name, query) {
+  const needle = foldCloudSearch(query).trim();
+  return !needle || foldCloudSearch(name).includes(needle);
+}
+
+function visibleCloudEntries() {
+  const d = state.drives;
+  const query = (d.query || "").trim();
+  const folder = d.folderEntries || d.entries || [];
+  if (!query) return folder;
+  const local = folder.filter((entry) => cloudNameMatches(entry.name, query));
+  const seen = new Set(local.map((entry) => entry.path));
+  const remote = (d.searchEntries || []).filter((entry) => cloudNameMatches(entry.name, query) && !seen.has(entry.path));
+  return local.concat(remote);
+}
+
+function applyLocalCloudFilter() {
+  const d = state.drives;
+  d.entries = visibleCloudEntries();
+  paintCloudList();
+}
+
+function paintCloudList() {
+  const d = state.drives;
+  const list = $("drive-list");
+  if (!list) return;
+  const view = state.nasView === "grid" ? "grid" : "list";
+  const query = (d.query || "").trim();
   const entries = d.entries || [];
-  $("drive-list").innerHTML = entries.map((e) => {
+  list.className = view === "grid" ? "file-grid" : "file-table";
+  list.innerHTML = entries.map((e) => {
     const selected = d.selected.has(e.path);
     if (view === "grid") {
       return `<div class="file-card ${selected ? "selected" : ""}">
@@ -4582,43 +4872,42 @@ function renderCloudBrowse(root) {
         <label class="check"><input type="checkbox" data-sel="${esc(e.path)}" ${selected ? "checked" : ""}> Elegir</label>
       </div>`;
     }
-    return `<div class="file-row ${selected ? "selected" : ""}">
-      <label class="check"><input type="checkbox" data-sel="${esc(e.path)}" ${selected ? "checked" : ""}></label>
+    return `<div class="file-row cloud-file-row ${selected ? "selected" : ""}">
+      <label class="check file-check"><input type="checkbox" data-sel="${esc(e.path)}" ${selected ? "checked" : ""}></label>
+      <span class="file-icon" aria-hidden="true"><span class="material-symbols-rounded">${e.is_dir ? "folder" : (mediaKind(e.name) === "video" ? "movie" : "draft")}</span></span>
       <button type="button" class="linkish" data-enter="${esc(e.path)}" data-dir="${e.is_dir ? 1 : 0}" data-name="${esc(e.name)}">
         <strong class="file-name">${esc(e.name)}</strong>
         <div class="muted mobile-meta">${e.is_dir ? "Carpeta" : fmtBytes(e.size)}</div>
       </button>
       <span class="col-size muted">${e.is_dir ? "—" : fmtBytes(e.size)}</span>
-      <span></span><span></span>
-      <button type="button" class="icon-btn" data-dl="${esc(e.path)}" aria-label="Descargar"><span class="material-symbols-rounded">download</span></button>
+      <span class="file-actions"><button type="button" class="icon-btn" data-dl="${esc(e.path)}" aria-label="Descargar"><span class="material-symbols-rounded">download</span></button></span>
     </div>`;
-  }).join("") || `<div class="muted">Sin elementos.</div>`;
-  $("drive-list").querySelectorAll("[data-sel]").forEach((box) => {
+  }).join("") || `<div class="muted">${query ? "Sin coincidencias." : "Sin elementos."}</div>`;
+  list.querySelectorAll("[data-sel]").forEach((box) => {
     box.onchange = () => {
       if (box.checked) d.selected.add(box.dataset.sel); else d.selected.delete(box.dataset.sel);
-      updateDriveSpace();
+      const row = box.closest(".file-row, .file-card");
+      if (row) row.classList.toggle("selected", box.checked);
+      syncDriveSelectBar();
     };
   });
-  $("drive-list").querySelectorAll("[data-enter]").forEach((btn) => {
+  list.querySelectorAll("[data-enter]").forEach((btn) => {
     btn.onclick = () => {
       if (btn.dataset.dir === "1") {
+        d.query = "";
+        d.searchEntries = [];
+        d.searchOpen = false;
         d.crumbs.push({ path: btn.dataset.enter, name: btn.dataset.name });
         browseDrive(btn.dataset.enter, btn.dataset.name, true);
       } else {
-        d.selected.add(btn.dataset.enter);
-        sendSelection();
+        openCloudDownload([btn.dataset.enter]);
       }
     };
   });
-  $("drive-list").querySelectorAll("[data-dl]").forEach((btn) => {
-    btn.onclick = () => {
-      d.selected = new Set([btn.dataset.dl]);
-      sendSelection();
-    };
+  list.querySelectorAll("[data-dl]").forEach((btn) => {
+    btn.onclick = () => downloadCloudItem(btn.dataset.dl);
   });
-  $("drive-queue").innerHTML = (state.queues || []).map((q) => `<option value="${q.id}">${esc(q.name)}</option>`).join("");
-  $("drive-send").onclick = sendSelection;
-  updateDriveSpace();
+  syncDriveSelectBar();
 }
 
 function cloudConfigHtml(source) {
@@ -4732,17 +5021,15 @@ function bindCloudConfig(source) {
 }
 
 function openCloudSearch() {
-  openActionScreen({
-    title: "Buscar",
-    primary: "Buscar",
-    body: `<input class="field" id="cloud-search-field" placeholder="Buscar por nombre" value="${esc(state.drives.query || "")}">`,
-  }).then((ok) => {
-    if (!ok) return;
-    const field = $("cloud-search-field");
-    state.drives.query = field ? field.value.trim() : "";
-    searchDrive();
-  });
-  setTimeout(() => { if ($("cloud-search-field")) $("cloud-search-field").focus(); }, 20);
+  if (state.tab !== "drives" || state.cloudLevel !== "browse") return;
+  state.drives.searchOpen = true;
+  const field = $("drive-search");
+  if (!field) {
+    renderDrives();
+    return;
+  }
+  field.classList.remove("hidden");
+  field.focus();
 }
 
 function openCloudLinkPrompt() {
@@ -5154,19 +5441,26 @@ function renderSettings() {
           <span class="material-symbols-rounded">chevron_right</span>
         </div>
       </button>
+      <section class="card" id="update-card">
+        <div class="row" style="justify-content:space-between;align-items:center">
+          <h3>Actualizaciones</h3>
+          <span class="update-badge hidden" id="update-badge">Nueva versión disponible</span>
+        </div>
+        <div class="muted" id="update-current">Versión actual: ${esc(shortCommit((state.updateInfo && state.updateInfo.current_commit) || ""))}</div>
+        <div id="update-release" class="update-release hidden"></div>
+        <div class="muted" id="update-status">${esc(state.updateStatus || "")}</div>
+        <div class="row">
+          <button class="btn ghost" type="button" id="update-check">Buscar actualizaciones</button>
+          <button class="btn hidden" type="button" id="update-apply">Actualizar ahora</button>
+        </div>
+      </section>
       <section class="card" id="profile-card">
         <h3>Perfil de usuario</h3>
         <p class="muted">Cada perfil guarda su propio historial y el punto donde dejó un video.</p>
-        <label>Nombre
-          <input class="field" id="profile-name" value="${esc((state.userProfile && state.userProfile.name) || "")}">
-        </label>
         <div class="row">
-          <button class="btn" type="button" id="profile-rename">Guardar nombre</button>
-          <button class="btn ghost" type="button" id="profile-create">Nuevo perfil</button>
+          <button class="btn" type="button" id="profile-open-picker">Elegir perfil</button>
+          <button class="btn ghost" type="button" id="profile-manage-settings">Administrar perfiles</button>
         </div>
-        <label>Cambiar de perfil
-          <select class="field" id="profile-switch">${((state.userProfiles || []).map((user) => `<option value="${esc(user.id)}" ${state.userProfile && state.userProfile.id === user.id ? "selected" : ""}>${esc(user.name)}</option>`).join(""))}</select>
-        </label>
       </section>
       <section class="card">
         <h3>Subtítulos</h3>
@@ -5286,11 +5580,101 @@ function renderSettings() {
   $("logout").onclick = logout;
   if ($("open-system-status")) $("open-system-status").onclick = () => openSystemStatus();
   if ($("open-live-users")) $("open-live-users").onclick = () => openLiveUsers();
-  if ($("profile-rename")) $("profile-rename").onclick = () => renameCurrentProfile();
-  if ($("profile-create")) $("profile-create").onclick = () => createUserProfile();
-  if ($("profile-switch")) $("profile-switch").onchange = () => switchUserProfile($("profile-switch").value);
+  if ($("profile-open-picker")) $("profile-open-picker").onclick = () => openProfileGate(false);
+  if ($("profile-manage-settings")) $("profile-manage-settings").onclick = () => openProfileGate(true);
+  if ($("update-check")) $("update-check").onclick = () => checkForUpdates(true);
+  if ($("update-apply")) $("update-apply").onclick = () => applyUpdateNow();
+  paintUpdateCard();
+  if (!state.updateInfo) checkForUpdates(false);
   paintSystemStatus();
   refreshLiveUsersGlance();
+}
+
+function shortCommit(value) {
+  const text = String(value || "").trim();
+  if (!text) return "desconocida";
+  return text.length > 7 ? text.slice(0, 7) : text;
+}
+
+function paintUpdateCard() {
+  const info = state.updateInfo || {};
+  if ($("update-current")) {
+    $("update-current").textContent = `Versión actual: ${shortCommit(info.current_commit)}`;
+  }
+  const available = !!info.update_available;
+  if ($("update-badge")) $("update-badge").classList.toggle("hidden", !available);
+  if ($("update-apply")) {
+    $("update-apply").classList.toggle("hidden", !available);
+    $("update-apply").disabled = !!state.updateBusy || info.can_update_now === false;
+  }
+  if ($("update-check")) $("update-check").disabled = !!state.updateBusy;
+  const release = $("update-release");
+  if (release) {
+    if (available) {
+      const title = info.release_name || info.latest_tag || "Nueva versión";
+      const notes = (info.release_notes || "").trim();
+      release.classList.remove("hidden");
+      release.innerHTML = `<strong>${esc(title)}</strong>${notes ? `<pre class="update-notes">${esc(notes)}</pre>` : ""}`;
+    } else {
+      release.classList.add("hidden");
+      release.innerHTML = "";
+    }
+  }
+  if ($("update-status")) {
+    const busy = info.busy_reason || "";
+    $("update-status").textContent = state.updateStatus || busy || info.error || "";
+  }
+}
+
+async function checkForUpdates(fromButton) {
+  if (state.updateBusy) return;
+  if (fromButton) state.updateStatus = "Buscando actualizaciones…";
+  paintUpdateCard();
+  try {
+    state.updateInfo = await api("/api/v1/system/update/check");
+    if (fromButton) {
+      if (state.updateInfo.error) state.updateStatus = state.updateInfo.error;
+      else if (state.updateInfo.update_available) state.updateStatus = "";
+      else state.updateStatus = "Ya tienes la última versión.";
+    } else if (!state.updateStatus) {
+      state.updateStatus = "";
+    }
+  } catch (err) {
+    state.updateStatus = err.message;
+    if (!state.updateInfo) state.updateInfo = { current_commit: "" };
+  }
+  paintUpdateCard();
+}
+
+async function applyUpdateNow() {
+  if (state.updateBusy) return;
+  state.updateBusy = true;
+  state.updateStatus = "Descargando y verificando SHA-256…";
+  paintUpdateCard();
+  try {
+    const result = await api("/api/v1/system/update/apply", { method: "POST", json: {} });
+    state.updateStatus = "Reiniciando kitsuDrive…";
+    paintUpdateCard();
+    await waitForServerBack();
+    location.reload();
+    return result;
+  } catch (err) {
+    state.updateBusy = false;
+    state.updateStatus = err.message;
+    paintUpdateCard();
+  }
+}
+
+async function waitForServerBack() {
+  const started = Date.now();
+  while (Date.now() - started < 90000) {
+    try {
+      const res = await fetch("/api/v1/health", { cache: "no-store" });
+      if (res.ok) return;
+    } catch (_) {}
+    await new Promise((resolve) => setTimeout(resolve, 800));
+  }
+  throw new Error("kitsuDrive no volvió a responder después de actualizar.");
 }
 
 async function switchDrive(source) {
@@ -5333,44 +5717,65 @@ async function browseDrive(path, name, keepCrumbs) {
     const q = new URLSearchParams({ path });
     if (d.source === "kumoyami" && d.mode === "library") q.set("mode", "library");
     const data = await api(`/api/v1/providers/${d.source}/browse?${q}`);
-    d.entries = data.entries || [];
+    d.folderEntries = data.entries || [];
+    d.entries = d.folderEntries;
+    d.searchEntries = [];
+    d.query = "";
+    d.searchOpen = false;
     d.selected = new Set();
     d.browseError = "";
     renderDrives();
   } catch (err) {
     d.entries = [];
+    d.folderEntries = [];
+    d.searchEntries = [];
     d.browseError = err.message;
     renderDrives();
   }
 }
 
-async function searchDrive() {
-  const q = (state.drives.query || "").trim();
+function scheduleCloudSearch() {
+  const d = state.drives;
+  clearTimeout(d.searchTimer);
+  const q = (d.query || "").trim();
   if (!q) {
-    if (state.drives.path === "roots") {
-      await openCloudAccount("google_drive", state.cloudAccountId);
-      return;
-    }
-    await browseDrive(state.drives.path, "", true);
+    d.searchEntries = [];
+    d.entries = d.folderEntries || [];
+    d.browseError = "";
+    paintCloudList();
     return;
   }
-  if (state.drives.source === "openlist") {
-    const needle = q.toLowerCase();
-    state.drives.entries = (state.drives.entries || []).filter((e) => (e.name || "").toLowerCase().includes(needle));
-    renderDrives();
+  d.searchTimer = setTimeout(() => { searchDrive(); }, 280);
+}
+
+async function searchDrive() {
+  const d = state.drives;
+  const q = (d.query || "").trim();
+  if (!q) {
+    d.searchEntries = [];
+    d.entries = d.folderEntries || [];
+    d.browseError = "";
+    paintCloudList();
     return;
   }
+  applyLocalCloudFilter();
   try {
-    const mode = state.drives.source === "kumoyami" && state.drives.mode === "library" ? "&mode=library" : "";
-    const source = state.drives.source === "kumoyami" ? "kumoyami" : "google_drive";
-    const data = await api(`/api/v1/providers/${source}/search?q=${encodeURIComponent(q)}${mode}`);
-    state.drives.entries = data.entries || [];
-    state.drives.selected = new Set();
-    state.drives.browseError = "";
-    renderDrives();
+    const params = new URLSearchParams({
+      source: d.source === "kumoyami" ? "kumoyami" : d.source,
+      q,
+      path: d.path || "/",
+    });
+    if (d.source === "kumoyami" && d.mode === "library") params.set("mode", "library");
+    const data = await api(`/api/v1/cloud/search?${params}`);
+    if ((d.query || "").trim() !== q) return;
+    d.searchEntries = data.entries || [];
+    d.browseError = "";
+    applyLocalCloudFilter();
   } catch (err) {
-    state.drives.browseError = err.message;
-    renderDrives();
+    if ((d.query || "").trim() !== q) return;
+    d.searchEntries = [];
+    d.browseError = err.message;
+    applyLocalCloudFilter();
   }
 }
 
@@ -5379,7 +5784,11 @@ async function openDriveLink() {
   if (!link) return;
   try {
     const data = await api(`/api/v1/providers/${state.drives.source}/open-link`, { method: "POST", json: { url: link } });
-    state.drives.entries = data.entries || [];
+    state.drives.folderEntries = data.entries || [];
+    state.drives.entries = state.drives.folderEntries;
+    state.drives.searchEntries = [];
+    state.drives.query = "";
+    state.drives.searchOpen = false;
     state.drives.path = data.path || link;
     state.drives.crumbs.push({ path: state.drives.path, name: "Enlace compartido" });
     state.drives.selected = new Set();
@@ -5390,37 +5799,90 @@ async function openDriveLink() {
   }
 }
 
-async function updateDriveSpace() {
-  const queueId = $("drive-queue") && $("drive-queue").value;
+function selectedCloudItems(paths) {
+  const wanted = paths ? new Set(paths) : state.drives.selected;
+  return (state.drives.entries || []).filter((e) => wanted.has(e.path));
+}
+
+function syncDriveSelectBar() {
+  const bar = $("drive-select-bar");
+  if (!bar) return;
+  const count = (state.drives.selected && state.drives.selected.size) || 0;
+  bar.classList.toggle("hidden", count === 0);
+  if ($("drive-select-count")) {
+    $("drive-select-count").textContent = count === 1 ? "1 seleccionado" : `${count} seleccionados`;
+  }
+  document.body.classList.toggle("cloud-selecting", count > 0 && state.tab === "drives" && state.cloudLevel === "browse");
+}
+
+function downloadCloudItem(path) {
+  openCloudDownload([path]);
+}
+
+function openCloudDownload(paths) {
+  const items = selectedCloudItems(paths);
+  if (!items.length) return toast("Selecciona archivos o carpetas");
+  if (!(state.queues || []).length) return toast("Crea una cola primero");
+  state.cloudDownloadPaths = items.map((item) => item.path);
+  state.cloudScroll = window.scrollY || 0;
+  const bytes = items.reduce((sum, e) => sum + (e.is_dir ? 0 : (e.size || 0)), 0);
+  $("download-summary").textContent = items.length === 1 ? items[0].name : `${items.length} elementos seleccionados`;
+  $("download-size").textContent = bytes ? fmtBytes(bytes) : "Carpetas incluidas";
+  $("download-queue").innerHTML = (state.queues || []).map((q) => `<option value="${q.id}">${esc(q.name)}</option>`).join("");
+  $("download-modal").classList.remove("hidden");
+  updateDownloadSpace();
+  pushAppHistory({ screen: "descargar" });
+}
+
+function closeCloudDownload() {
+  if ($("download-modal")) $("download-modal").classList.add("hidden");
+}
+
+async function updateDownloadSpace() {
+  const queueId = $("download-queue") && $("download-queue").value;
   const queue = (state.queues || []).find((q) => q.id === queueId);
-  if (!queue || !$("drive-space")) return;
-  const selected = (state.drives.entries || []).filter((e) => state.drives.selected.has(e.path));
-  const bytes = selected.reduce((sum, e) => sum + (e.is_dir ? 0 : (e.size || 0)), 0);
+  if (!queue || !$("download-space")) return;
+  const items = selectedCloudItems(state.cloudDownloadPaths || []);
+  const bytes = items.reduce((sum, e) => sum + (e.is_dir ? 0 : (e.size || 0)), 0);
   try {
     const proj = await api(`/api/v1/space?dest=${encodeURIComponent(queue.dest_dir)}&bytes=${bytes}`);
-    $("drive-space").textContent = proj.summary || "";
+    $("download-space").textContent = proj.summary || "";
   } catch {
-    $("drive-space").textContent = "";
+    $("download-space").textContent = "";
   }
 }
 
-async function sendSelection() {
-  const queueId = $("drive-queue") && $("drive-queue").value;
+async function submitCloudDownload(ev) {
+  ev.preventDefault();
+  const queueId = $("download-queue") && $("download-queue").value;
   if (!queueId) return toast("Crea una cola primero");
-  const items = (state.drives.entries || []).filter((e) => state.drives.selected.has(e.path));
+  const items = selectedCloudItems(state.cloudDownloadPaths || []);
   if (!items.length) return toast("Selecciona archivos o carpetas");
+  const queue = (state.queues || []).find((item) => item.id === queueId);
+  const scroll = state.cloudScroll || window.scrollY || 0;
   try {
     await api(`/api/v1/queues/${queueId}/enqueue`, {
       method: "POST",
       json: { source: state.drives.source, items },
     });
-    toast("Enviado a la cola");
+    closeCloudDownload();
     state.drives.selected = new Set();
-    await refreshQueues();
-    setTab("colas");
+    state.cloudDownloadPaths = [];
+    state.cloudScroll = scroll;
+    if (state.tab === "drives" && state.cloudLevel === "browse") {
+      paintCloudList();
+      restoreCloudScroll();
+    }
+    syncDriveSelectBar();
+    toast(`Enviado a ${queue && queue.name ? queue.name : "la cola"}`);
+    refreshQueues(true);
   } catch (err) {
     toast(err.message);
   }
+}
+
+async function sendSelection() {
+  openCloudDownload();
 }
 
 async function importDriveFile(file) {
@@ -5755,7 +6217,7 @@ function onAppPopState(ev) {
 }
 
 function closeTopScreen() {
-  const ids = ["action-modal", "picker-modal", "extract-modal", "move-modal", "cast-modal", "drive-screen"];
+  const ids = ["action-modal", "picker-modal", "extract-modal", "download-modal", "move-modal", "cast-modal", "drive-screen"];
   for (const id of ids) {
     const el = $(id);
     if (el && !el.classList.contains("hidden")) {
@@ -5768,11 +6230,30 @@ function closeTopScreen() {
       return true;
     }
   }
+  if ($("profile-editor") && !$("profile-editor").classList.contains("hidden")) {
+    closeProfileEditor();
+    return true;
+  }
+  if ($("profile-gate") && !$("profile-gate").classList.contains("hidden") && state.userProfile) {
+    closeProfileGate();
+    return true;
+  }
   return false;
 }
 
 function bindShellControls() {
   $("select-close").onclick = clearNasSelection;
+  if ($("drive-send")) $("drive-send").onclick = () => openCloudDownload();
+  if ($("drive-select-clear")) $("drive-select-clear").onclick = () => {
+    state.drives.selected = new Set();
+    if (state.tab === "drives" && state.cloudLevel === "browse") renderCloudBrowse($("tab-drives"));
+    else syncDriveSelectBar();
+  };
+  window.addEventListener("resize", () => {
+    if ($("select-count") && !$("select-bar").classList.contains("hidden")) {
+      $("select-count").textContent = selectCountLabel(state.nasSelected.size);
+    }
+  });
   $("select-copy").onclick = () => setClipboard("copy");
   $("select-cut").onclick = () => setClipboard("cut");
   $("select-rename").onclick = () => {
@@ -6752,9 +7233,16 @@ function handleAppBack() {
     $("drive-screen").classList.add("hidden");
     return;
   }
+  if (state.tab === "colas" && state.queueEdit) {
+    closeQueueEditor();
+    return;
+  }
   if (state.tab === "colas" && state.queueDetailId) {
-    state.queueDetailId = "";
-    renderQueues();
+    if (state.queueDetailTab === "cola" && state.queueDetailPath) {
+      queueDetailGoUp();
+      return;
+    }
+    closeQueueDetail();
     return;
   }
   if (state.tab === "actividad" && state.activityDetail) {
@@ -6768,9 +7256,9 @@ function handleAppBack() {
       state.cloudAdding = false;
       state.cloudLevel = state.cloudEditReturn || "providers";
     } else if (state.cloudLevel === "browse") {
-      state.cloudLevel = cloudHomeLevel(state.drives.source);
+      leaveCloudBrowse(cloudHomeLevel(state.drives.source));
     } else {
-      state.cloudLevel = "providers";
+      leaveCloudBrowse("providers");
     }
     renderDrives();
     return;
@@ -7081,7 +7569,8 @@ async function cancelPretranscode() {
   }
 }
 
-if ($("profile-pill")) $("profile-pill").onclick = () => setTab("ajustes");
+const PROFILE_COLORS = ["#5C6BC0", "#2E7D6F", "#C75B6A", "#C48A2A", "#7E57C2", "#00838F", "#00796B", "#0288D1"];
+const PROFILE_ICONS = ["", "movie", "star", "favorite", "pets", "sports_esports", "music_note", "rocket_launch"];
 
 function clientId() {
   let id = localStorage.getItem("kitsudrive.clientId");
@@ -7111,9 +7600,45 @@ function deviceLabel() {
   return name;
 }
 
+function savedProfileId() {
+  return localStorage.getItem("kitsudrive.active_profile_id") || localStorage.getItem("kitsudrive.userId") || "";
+}
+
+function rememberProfile(id) {
+  if (!id) {
+    localStorage.removeItem("kitsudrive.active_profile_id");
+    localStorage.removeItem("kitsudrive.userId");
+    return;
+  }
+  localStorage.setItem("kitsudrive.active_profile_id", id);
+  localStorage.setItem("kitsudrive.userId", id);
+}
+
+function profileAvatarHtml(user, extraClass) {
+  const color = (user && user.avatar_color) || "#5C6BC0";
+  const icon = (user && user.avatar_icon) || "";
+  const letter = ((user && user.name) || "?").trim().charAt(0).toUpperCase() || "?";
+  const inner = icon ? `<span class="material-symbols-rounded">${esc(icon)}</span>` : esc(letter);
+  return `<span class="profile-avatar ${extraClass || ""}" style="background:${esc(color)}">${inner}</span>`;
+}
+
 function paintProfilePill() {
-  const pill = $("profile-pill");
-  if (pill) pill.textContent = (state.userProfile && state.userProfile.name) || "Perfil";
+  const name = (state.userProfile && state.userProfile.name) || "Perfil";
+  if ($("profile-pill-name")) $("profile-pill-name").textContent = name;
+  const avatar = $("profile-pill-avatar");
+  if (!avatar) return;
+  const color = (state.userProfile && state.userProfile.avatar_color) || "#5C6BC0";
+  const icon = (state.userProfile && state.userProfile.avatar_icon) || "";
+  avatar.style.background = color;
+  avatar.innerHTML = icon ? `<span class="material-symbols-rounded">${esc(icon)}</span>` : esc((name.trim().charAt(0) || "?").toUpperCase());
+}
+
+function refreshProfileSurfaces() {
+  paintProfilePill();
+  if (state.tab === "nas") renderNas();
+  if (state.tab === "historial") renderHistorial();
+  if (state.tab === "ajustes") renderSettings();
+  sendPresenceHeartbeat();
 }
 
 async function refreshUserHistory() {
@@ -7127,68 +7652,183 @@ async function refreshUserHistory() {
 async function startUserSession() {
   const listed = await api(`/api/v1/users?client_id=${encodeURIComponent(clientId())}`);
   state.userProfiles = listed.users || [];
-  let profile = listed.current;
-  const saved = localStorage.getItem("kitsudrive.userId");
-  if (!profile && saved) profile = state.userProfiles.find((user) => user.id === saved) || null;
-  if (!profile) {
-    profile = await api("/api/v1/users", { method: "POST", json: { name: defaultProfileName(), client_id: clientId() } });
-    localStorage.setItem("kitsudrive.userId", profile.id);
-  } else if (!(profile.client_ids || []).includes(clientId())) {
+  const saved = savedProfileId();
+  let profile = saved ? state.userProfiles.find((user) => user.id === saved) || null : null;
+  if (!profile && listed.current) profile = listed.current;
+  if (profile && !(profile.client_ids || []).includes(clientId())) {
     profile = await api(`/api/v1/users/${encodeURIComponent(profile.id)}`, { method: "PATCH", json: { client_id: clientId() } });
   }
   state.userProfile = profile;
-  localStorage.setItem("kitsudrive.userId", profile.id);
-  await refreshUserHistory();
+  if (profile) {
+    rememberProfile(profile.id);
+    await refreshUserHistory();
+  } else {
+    rememberProfile("");
+    state.userHistory = null;
+    paintProfilePill();
+  }
   const again = await api("/api/v1/users");
   state.userProfiles = again.users || [];
   startPresenceLoop();
-  if (state.tab === "nas") renderNas();
-  if (state.tab === "historial") renderHistorial();
-  if (state.tab === "ajustes") renderSettings();
-}
-
-async function renameCurrentProfile() {
-  if (!state.userProfile) return;
-  const name = ($("profile-name") && $("profile-name").value.trim()) || "";
-  try {
-    state.userProfile = await api(`/api/v1/users/${encodeURIComponent(state.userProfile.id)}`, { method: "PATCH", json: { name } });
-    toast("Perfil actualizado");
-    await startUserSession();
-  } catch (err) {
-    toast(err.message);
-  }
-}
-
-async function createUserProfile() {
-  const typed = ($("profile-name") && $("profile-name").value.trim()) || "";
-  const current = (state.userProfile && state.userProfile.name) || "";
-  const name = typed && typed !== current ? typed : `Perfil ${(state.userProfiles || []).length + 1}`;
-  try {
-    const profile = await api("/api/v1/users", { method: "POST", json: { name, client_id: clientId() } });
-    localStorage.setItem("kitsudrive.userId", profile.id);
-    toast(`Perfil ${profile.name}`);
-    await startUserSession();
-  } catch (err) {
-    toast(err.message);
-  }
+  refreshProfileSurfaces();
+  if (!state.userProfile) openProfileGate(false);
 }
 
 async function switchUserProfile(id) {
   if (!id) return;
   try {
     state.userProfile = await api(`/api/v1/users/${encodeURIComponent(id)}`, { method: "PATCH", json: { client_id: clientId() } });
-    localStorage.setItem("kitsudrive.userId", id);
+    rememberProfile(id);
     await refreshUserHistory();
     const listed = await api("/api/v1/users");
     state.userProfiles = listed.users || [];
+    closeProfileGate();
     toast(`Ahora usas ${state.userProfile.name}`);
-    if (state.tab === "nas") renderNas();
-    if (state.tab === "historial") renderHistorial();
-    if (state.tab === "ajustes") renderSettings();
-    sendPresenceHeartbeat();
+    refreshProfileSurfaces();
   } catch (err) {
     toast(err.message);
   }
+}
+
+function openProfileGate(manage) {
+  state.profileManage = !!manage;
+  closeProfileEditor();
+  renderProfileGate();
+  if ($("profile-gate")) $("profile-gate").classList.remove("hidden");
+}
+
+function closeProfileGate() {
+  if ($("profile-gate")) $("profile-gate").classList.add("hidden");
+  closeProfileEditor();
+  state.profileManage = false;
+}
+
+function closeProfileEditor() {
+  if ($("profile-editor")) $("profile-editor").classList.add("hidden");
+  state.profileEditId = "";
+}
+
+function renderProfileGate() {
+  const grid = $("profile-grid");
+  if (!grid) return;
+  const users = state.userProfiles || [];
+  const manage = !!state.profileManage;
+  const tiles = users.map((user) => `<button type="button" class="profile-tile" data-profile-id="${esc(user.id)}">
+      ${profileAvatarHtml(user, "profile-avatar-lg")}
+      <strong>${esc(user.name)}</strong>
+      ${manage ? `<span class="muted">Editar</span>` : ""}
+    </button>`).join("");
+  const addLabel = users.length ? "Agregar perfil" : "Crear primer perfil";
+  grid.innerHTML = `${tiles}<button type="button" class="profile-tile profile-tile-add" id="profile-add">
+      <span class="profile-avatar profile-avatar-lg profile-avatar-add"><span class="material-symbols-rounded">add</span></span>
+      <strong>${addLabel}</strong>
+    </button>`;
+  if ($("profile-manage")) $("profile-manage").textContent = manage ? "Listo" : "Administrar perfiles";
+  if ($("profile-gate-title")) $("profile-gate-title").textContent = manage ? "Administrar perfiles" : "¿Quién está viendo?";
+  grid.querySelectorAll("[data-profile-id]").forEach((btn) => {
+    btn.onclick = () => {
+      if (state.profileManage) openProfileEditor(btn.dataset.profileId);
+      else switchUserProfile(btn.dataset.profileId);
+    };
+  });
+  if ($("profile-add")) $("profile-add").onclick = () => openProfileEditor("");
+}
+
+function openProfileEditor(id) {
+  const user = (state.userProfiles || []).find((item) => item.id === id) || null;
+  state.profileEditId = user ? user.id : "";
+  state.profileEditColor = (user && user.avatar_color) || PROFILE_COLORS[(state.userProfiles || []).length % PROFILE_COLORS.length];
+  state.profileEditIcon = (user && user.avatar_icon) || "";
+  if ($("profile-editor-title")) $("profile-editor-title").textContent = user ? "Editar perfil" : "Nuevo perfil";
+  if ($("profile-editor-name")) $("profile-editor-name").value = user ? user.name : "";
+  if ($("profile-editor-delete")) $("profile-editor-delete").classList.toggle("hidden", !user);
+  renderProfileEditorChoices();
+  if ($("profile-editor")) $("profile-editor").classList.remove("hidden");
+  if ($("profile-editor-name")) $("profile-editor-name").focus();
+}
+
+function renderProfileEditorChoices() {
+  if ($("profile-editor-colors")) {
+    $("profile-editor-colors").innerHTML = PROFILE_COLORS.map((color) => `<button type="button" class="profile-swatch ${state.profileEditColor === color ? "active" : ""}" data-color="${color}" style="background:${color}" aria-label="Color ${color}"></button>`).join("");
+    $("profile-editor-colors").querySelectorAll("[data-color]").forEach((btn) => {
+      btn.onclick = () => {
+        state.profileEditColor = btn.dataset.color;
+        renderProfileEditorChoices();
+      };
+    });
+  }
+  if ($("profile-editor-icons")) {
+    $("profile-editor-icons").innerHTML = PROFILE_ICONS.map((icon) => `<button type="button" class="profile-icon-choice ${state.profileEditIcon === icon ? "active" : ""}" data-icon="${icon}" aria-label="${icon || "Inicial"}">${icon ? `<span class="material-symbols-rounded">${icon}</span>` : "A"}</button>`).join("");
+    $("profile-editor-icons").querySelectorAll("[data-icon]").forEach((btn) => {
+      btn.onclick = () => {
+        state.profileEditIcon = btn.dataset.icon;
+        renderProfileEditorChoices();
+      };
+    });
+  }
+}
+
+async function saveProfileEditor(ev) {
+  if (ev) ev.preventDefault();
+  const name = ($("profile-editor-name") && $("profile-editor-name").value.trim()) || "";
+  if (!name) return toast("El perfil necesita un nombre");
+  const payload = { name, avatar_color: state.profileEditColor, avatar_icon: state.profileEditIcon || "" };
+  try {
+    let profile;
+    if (state.profileEditId) {
+      profile = await api(`/api/v1/users/${encodeURIComponent(state.profileEditId)}`, { method: "PATCH", json: payload });
+      if (state.userProfile && state.userProfile.id === profile.id) state.userProfile = profile;
+    } else {
+      profile = await api("/api/v1/users", { method: "POST", json: Object.assign({ client_id: clientId() }, payload) });
+    }
+    const created = !state.profileEditId;
+    const listed = await api("/api/v1/users");
+    state.userProfiles = listed.users || [];
+    closeProfileEditor();
+    if (created) {
+      await switchUserProfile(profile.id);
+      return;
+    }
+    renderProfileGate();
+    paintProfilePill();
+    toast("Perfil actualizado");
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function deleteEditedProfile() {
+  if (!state.profileEditId) return;
+  const user = (state.userProfiles || []).find((item) => item.id === state.profileEditId);
+  if (!(await askConfirm("Eliminar perfil", `Se borrará ${user ? user.name : "este perfil"} y su historial.`, []))) return;
+  try {
+    await api(`/api/v1/users/${encodeURIComponent(state.profileEditId)}`, { method: "DELETE" });
+    if (state.userProfile && state.userProfile.id === state.profileEditId) {
+      state.userProfile = null;
+      state.userHistory = null;
+      rememberProfile("");
+    }
+    const listed = await api("/api/v1/users");
+    state.userProfiles = listed.users || [];
+    closeProfileEditor();
+    renderProfileGate();
+    paintProfilePill();
+    if (!state.userProfile) openProfileGate(false);
+    toast("Perfil eliminado");
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function bindProfileGate() {
+  if ($("profile-pill")) $("profile-pill").onclick = () => openProfileGate(false);
+  if ($("profile-manage")) $("profile-manage").onclick = () => {
+    state.profileManage = !state.profileManage;
+    renderProfileGate();
+  };
+  if ($("profile-editor-form")) $("profile-editor-form").onsubmit = saveProfileEditor;
+  if ($("profile-editor-cancel")) $("profile-editor-cancel").onclick = closeProfileEditor;
+  if ($("profile-editor-delete")) $("profile-editor-delete").onclick = deleteEditedProfile;
 }
 
 function recordFolderVisit(path) {
@@ -7338,8 +7978,9 @@ function recentHistoryItems() {
   }));
   const videos = (history.playback || []).map((item) => {
     const parent = historyPathParts(item.path).slice(0, -1).join("/");
-    const mark = item.position_sec > 5
-      ? `Reanudar ${formatPlayerTime(item.position_sec)}${item.duration_sec ? ` / ${formatPlayerTime(item.duration_sec)}` : ""}`
+    const partial = item.position_sec > 5;
+    const mark = partial
+      ? `${formatPlayerTime(item.position_sec)}${item.duration_sec ? ` / ${formatPlayerTime(item.duration_sec)}` : ""}`
       : relativeVisit(item.updated_at);
     return {
       kind: "video",
@@ -7351,6 +7992,9 @@ function recentHistoryItems() {
       badge: "Video",
       at: item.updated_at || 0,
       removePath: parent,
+      position: item.position_sec || 0,
+      duration: item.duration_sec || 0,
+      partial,
     };
   });
   return [...folders, ...videos].sort((a, b) => (b.at || 0) - (a.at || 0));
@@ -7359,40 +8003,56 @@ function recentHistoryItems() {
 function renderHistorial() {
   const root = $("tab-historial");
   if (!root) return;
+  if (!state.userProfile) {
+    root.innerHTML = `<section class="history-panel" id="historial-panel">
+      <div class="history-head"><h2>Continuar viendo</h2></div>
+      <div class="muted">Elige un perfil para ver el historial.</div>
+      <button type="button" class="btn" id="history-pick-profile">Elegir perfil</button>
+    </section>`;
+    if ($("history-pick-profile")) $("history-pick-profile").onclick = () => openProfileGate(false);
+    return;
+  }
   const history = state.userHistory || {};
   const last = history.last_location || {};
   const lastMark = lastPlaybackMark();
   const items = recentHistoryItems();
   const visible = state.historyShowAll ? items : items.slice(0, 12);
-  const profileName = (state.userProfile && state.userProfile.name) || "Perfil";
   const copy = last.path ? continueCardCopy(last) : null;
-  const continueHtml = last.path ? `<button type="button" class="continue-card" id="history-continue">
-      <strong>Continuar donde te quedaste</strong>
-      <span>${esc(copy.title)}</span>
-      ${lastMark && lastMark.position_sec > 5 ? `<div class="resume-bar"><span style="width:${lastMark.duration_sec ? Math.min(100, (lastMark.position_sec / lastMark.duration_sec) * 100) : 8}%"></span></div><span class="muted">${esc(copy.subtitle)} · ${esc(formatPlayerTime(lastMark.position_sec))}${lastMark.duration_sec ? ` / ${esc(formatPlayerTime(lastMark.duration_sec))}` : ""}</span>` : `<span class="muted">${esc(copy.subtitle)}</span>`}
+  const hasHistory = !!(items.length || last.path);
+  const progress = lastMark && lastMark.position_sec > 5
+    ? `<div class="resume-bar"><span style="width:${lastMark.duration_sec ? Math.min(100, (lastMark.position_sec / lastMark.duration_sec) * 100) : 8}%"></span></div>`
+    : "";
+  const timeLine = lastMark && lastMark.position_sec > 5
+    ? `${formatPlayerTime(lastMark.position_sec)}${lastMark.duration_sec ? ` / ${formatPlayerTime(lastMark.duration_sec)}` : ""}`
+    : "";
+  const continueHtml = last.path ? `<button type="button" class="continue-card continue-hero" id="history-continue">
+      <span class="continue-play" aria-hidden="true"><span class="material-symbols-rounded">play_arrow</span></span>
+      <span class="continue-copy">
+        <strong class="continue-title">${esc(copy.title)}</strong>
+        ${progress}
+        <span class="muted continue-meta">${timeLine ? `${esc(timeLine)} · ` : ""}${esc(copy.subtitle)}</span>
+      </span>
     </button>` : `<div class="muted">Todavía no hay un punto para continuar en este perfil.</div>`;
   root.innerHTML = `<section class="history-panel" id="historial-panel">
-    <div class="history-profile card">
-      <div>
-        <div class="muted">Historial de</div>
-        <strong>${esc(profileName)}</strong>
-      </div>
-      <label>Cambiar de perfil
-        <select class="field" id="history-profile-switch">${((state.userProfiles || []).map((user) => `<option value="${esc(user.id)}" ${state.userProfile && state.userProfile.id === user.id ? "selected" : ""}>${esc(user.name)}</option>`).join(""))}</select>
-      </label>
-      <button type="button" class="btn small ghost" id="history-profile-settings">Gestionar perfiles</button>
-    </div>
-    <div class="history-head"><h2>Continuar</h2>${items.length || last.path ? `<button type="button" class="btn small ghost" id="history-clear">Borrar historial</button>` : ""}</div>
+    <div class="history-head"><h2>Continuar viendo</h2>${hasHistory ? `<button type="button" class="btn small ghost" id="history-clear">Limpiar</button>` : ""}</div>
     ${continueHtml}
-    <div class="history-head"><h2>Carpetas y videos recientes</h2></div>
-    ${visible.map((item) => `<div class="history-row"><button type="button" class="history-item" data-history-kind="${esc(item.kind)}" data-history-path="${esc(item.path)}" data-history-file="${esc(item.fullPath || "")}" data-history-name="${esc(item.file || "")}">${item.badge && item.badge !== item.title ? `<span class="history-badge">${esc(item.badge)}</span> ` : ""}<strong>${esc(item.title)}</strong><div class="muted">${esc(item.subtitle)}</div></button>${item.removePath ? `<button type="button" class="icon-btn" data-history-remove="${esc(item.removePath)}" aria-label="Quitar ${esc(item.title)}"><span class="material-symbols-rounded">close</span></button>` : ""}</div>`).join("") || `<div class="muted">Todavía no hay carpetas ni videos en este perfil.</div>`}
+    <div class="history-head"><h2>Recientes</h2></div>
+    ${visible.map((item) => `<div class="history-row">
+      <button type="button" class="history-item history-recent" data-history-kind="${esc(item.kind)}" data-history-path="${esc(item.path)}" data-history-file="${esc(item.fullPath || "")}" data-history-name="${esc(item.file || "")}">
+        <span class="history-icon" aria-hidden="true"><span class="material-symbols-rounded">${item.kind === "video" ? "movie" : "folder"}</span></span>
+        <span class="history-copy">
+          <strong>${esc(item.title)}</strong>
+          <span class="muted">${esc(item.subtitle)}</span>
+          ${item.partial ? `<div class="resume-bar"><span style="width:${item.duration ? Math.min(100, (item.position / item.duration) * 100) : 8}%"></span></div>` : ""}
+        </span>
+      </button>
+      ${item.removePath ? `<button type="button" class="icon-btn" data-history-remove="${esc(item.removePath)}" aria-label="Quitar ${esc(item.title)}"><span class="material-symbols-rounded">close</span></button>` : ""}
+    </div>`).join("") || `<div class="muted">Todavía no hay carpetas ni videos en este perfil.</div>`}
     ${items.length > 12 ? `<button type="button" class="btn small ghost" id="history-more">${state.historyShowAll ? "Ver menos" : "Ver más"}</button>` : ""}
   </section>`;
   if ($("history-clear")) $("history-clear").onclick = () => clearUserHistory();
   if ($("history-continue")) $("history-continue").onclick = () => continueWhereLeftOff();
   if ($("history-more")) $("history-more").onclick = () => { state.historyShowAll = !state.historyShowAll; renderHistorial(); };
-  if ($("history-profile-switch")) $("history-profile-switch").onchange = (ev) => switchUserProfile(ev.target.value);
-  if ($("history-profile-settings")) $("history-profile-settings").onclick = () => setTab("ajustes");
   root.querySelectorAll("[data-history-path]").forEach((btn) => {
     btn.onclick = async () => {
       if (btn.dataset.historyKind === "video" && btn.dataset.historyFile) {
@@ -7445,7 +8105,7 @@ function presencePayload(leaving) {
   return {
     client_id: clientId(),
     user_id: (state.userProfile && state.userProfile.id) || "",
-    user_name: (state.userProfile && state.userProfile.name) || defaultProfileName(),
+    user_name: (state.userProfile && state.userProfile.name) || "Invitado",
     device_label: deviceLabel(),
     state: leaving ? "browsing" : presenceState(),
     section,

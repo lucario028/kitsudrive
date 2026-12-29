@@ -314,10 +314,38 @@
     },
     "/api/v1/providers/{source}/search": {
       "get": {
-        "summary": "Buscar archivos y carpetas de Google Drive o KumoYami por nombre",
+        "summary": "Buscar archivos y carpetas de Google Drive, OpenList o KumoYami por nombre",
         "parameters": [
           { "name": "source", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "q", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "mode", "in": "query", "schema": { "type": "string" } },
+          { "name": "path", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Resultados" } }
+      }
+    },
+    "/api/v1/system/update/check": {
+      "get": {
+        "summary": "Comprobar si hay una Release nueva de kitsuDrive en GitHub",
+        "responses": { "200": { "description": "Versión instalada, Release latest y si se puede actualizar ahora" } }
+      }
+    },
+    "/api/v1/system/update/apply": {
+      "post": {
+        "summary": "Descargar el binario precompilado, verificar SHA-256 e instalarlo",
+        "responses": {
+          "200": { "description": "Binario reemplazado; el servicio se reinicia" },
+          "409": { "description": "Hay una descompresión o transferencia activa" }
+        }
+      }
+    },
+    "/api/v1/cloud/search": {
+      "get": {
+        "summary": "Buscar en la cuenta Cloud activa",
+        "parameters": [
+          { "name": "source", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "q", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "path", "in": "query", "schema": { "type": "string" } },
           { "name": "mode", "in": "query", "schema": { "type": "string" } }
         ],
         "responses": { "200": { "description": "Resultados" } }

@@ -243,6 +243,9 @@ impl ApiError {
     fn unauthorized() -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "Falta el token de acceso")
     }
+    fn conflict(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, message)
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -335,6 +338,8 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/nas/catalog/:serial", delete(nas_catalog_forget))
         .route("/api/v1/nas/info", get(nas_info))
         .route("/api/v1/system/status", get(system_status))
+        .route("/api/v1/system/update/check", get(system_update_check))
+        .route("/api/v1/system/update/apply", post(system_update_apply))
         .route("/api/v1/stream/pretranscode", post(pretranscode_start))
         .route("/api/v1/stream/pretranscode/:id", get(pretranscode_status))
         .route(
@@ -394,6 +399,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         )
         .route("/api/v1/providers/:source/browse", get(provider_browse))
         .route("/api/v1/providers/:source/search", get(provider_search))
+        .route("/api/v1/cloud/search", get(cloud_search))
         .route(
             "/api/v1/providers/:source/open-link",
             post(provider_open_link),
@@ -419,7 +425,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/events", get(events))
         .route("/api/v1/space", get(space_projection))
         .route("/api/v1/users", get(users_list).post(users_create))
-        .route("/api/v1/users/:id", patch(users_patch))
+        .route("/api/v1/users/:id", patch(users_patch).delete(users_delete))
         .route("/api/v1/users/:id/history", get(users_history).delete(users_history_clear))
         .route("/api/v1/users/:id/history/folder", post(users_history_folder).delete(users_history_folder_delete))
         .route("/api/v1/users/:id/history/playback", post(users_history_playback))
@@ -451,7 +457,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/openapi.json", get(openapi))
         .route("/api/v1/nas/file", get(nas_file))
         .route("/api/users", get(users_list).post(users_create))
-        .route("/api/users/:id", patch(users_patch))
+        .route("/api/users/:id", patch(users_patch).delete(users_delete))
         .route("/api/users/:id/history", get(users_history).delete(users_history_clear))
         .route("/api/users/:id/history/folder", post(users_history_folder).delete(users_history_folder_delete))
         .route("/api/users/:id/history/playback", post(users_history_playback))
@@ -1057,6 +1063,8 @@ struct UsersQuery {
 struct UserWriteBody {
     name: Option<String>,
     client_id: Option<String>,
+    avatar_color: Option<String>,
+    avatar_icon: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1088,6 +1096,8 @@ fn user_json(user: &crate::users::UserProfile) -> Value {
     json!({
         "id": user.id,
         "name": user.name,
+        "avatar_color": user.avatar_color,
+        "avatar_icon": user.avatar_icon,
         "client_ids": user.client_ids,
         "created_at": user.created_at,
         "updated_at": user.updated_at,
@@ -1131,7 +1141,15 @@ async fn users_create(
         .as_deref()
         .or(query.client_id.as_deref())
         .unwrap_or("");
-    let user = state.users.create(name, client).map_err(ApiError::bad)?;
+    let user = state
+        .users
+        .create_profile(
+            name,
+            client,
+            body.avatar_color.as_deref(),
+            body.avatar_icon.as_deref(),
+        )
+        .map_err(ApiError::bad)?;
     Ok(Json(user_json(&user)))
 }
 
@@ -1147,9 +1165,28 @@ async fn users_patch(
     }
     let user = state
         .users
-        .update(&id, body.name.as_deref(), body.client_id.as_deref())
+        .update_profile(
+            &id,
+            body.name.as_deref(),
+            body.client_id.as_deref(),
+            body.avatar_color.as_deref(),
+            body.avatar_icon.as_deref(),
+        )
         .map_err(ApiError::bad)?;
     Ok(Json(user_json(&user)))
+}
+
+async fn users_delete(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<UsersQuery>,
+) -> ApiResult<Json<Value>> {
+    if !request_authorized(&state, &headers, query.token.as_deref()) {
+        return Err(ApiError::unauthorized());
+    }
+    state.users.delete(&id).map_err(ApiError::bad)?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn users_history(
@@ -1290,6 +1327,54 @@ async fn system_status(State(state): State<Arc<ServerState>>) -> Json<Value> {
     .await
     .unwrap_or_else(|_| crate::system_status::read_status_for(&root));
     Json(json!(status))
+}
+
+fn update_busy_reason(state: &ServerState) -> Option<String> {
+    let extracting = state
+        .extract_queue
+        .snapshot()
+        .jobs
+        .iter()
+        .any(|job| job.status == "running" || job.status == "queued")
+        || state.manager.snapshot().iter().any(|queue| {
+            queue.tasks.iter().any(|task| {
+                matches!(
+                    task.extract_status,
+                    crate::models::ExtractStatus::Queued | crate::models::ExtractStatus::Extracting
+                )
+            })
+        });
+    let transferring = state.manager.snapshot().iter().any(|queue| {
+        queue
+            .tasks
+            .iter()
+            .any(|task| task.status.is_active())
+    }) || state
+        .fs_jobs
+        .snapshot()
+        .jobs
+        .iter()
+        .any(|job| job.status == "running" || job.status == "queued");
+    crate::updater::busy_reason(extracting, transferring)
+}
+
+async fn system_update_check(State(state): State<Arc<ServerState>>) -> Json<Value> {
+    let busy = update_busy_reason(&state);
+    Json(json!(crate::updater::check_for_update(busy).await))
+}
+
+async fn system_update_apply(State(state): State<Arc<ServerState>>) -> ApiResult<Json<Value>> {
+    if let Some(reason) = update_busy_reason(&state) {
+        return Err(ApiError::conflict(reason));
+    }
+    match crate::updater::apply_update().await {
+        Ok(tag) => Ok(Json(json!({
+            "ok": true,
+            "restarting": crate::updater::should_restart(),
+            "target_tag": tag,
+        }))),
+        Err(err) => Err(ApiError::bad(err)),
+    }
 }
 
 async fn nas_info(
@@ -4678,6 +4763,48 @@ async fn provider_browse(
 struct SearchQuery {
     q: Option<String>,
     mode: Option<String>,
+    path: Option<String>,
+    source: Option<String>,
+}
+
+fn fold_search_text(input: &str) -> String {
+    input
+        .chars()
+        .map(|ch| match ch {
+            'Á' | 'À' | 'Ä' | 'Â' | 'Ã' | 'Å' | 'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' => 'a',
+            'É' | 'È' | 'Ë' | 'Ê' | 'é' | 'è' | 'ë' | 'ê' => 'e',
+            'Í' | 'Ì' | 'Ï' | 'Î' | 'í' | 'ì' | 'ï' | 'î' => 'i',
+            'Ó' | 'Ò' | 'Ö' | 'Ô' | 'Õ' | 'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
+            'Ú' | 'Ù' | 'Ü' | 'Û' | 'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'Ñ' | 'ñ' => 'n',
+            'Ç' | 'ç' => 'c',
+            other => other,
+        })
+        .flat_map(|ch| ch.to_lowercase())
+        .collect()
+}
+
+fn entry_matches_query(name: &str, query: &str) -> bool {
+    let needle = fold_search_text(query);
+    !needle.is_empty() && fold_search_text(name).contains(&needle)
+}
+
+fn filter_entries_by_query(
+    entries: Vec<crate::models::RemoteEntry>,
+    query: &str,
+) -> Vec<crate::models::RemoteEntry> {
+    entries
+        .into_iter()
+        .filter(|entry| entry_matches_query(&entry.name, query))
+        .collect()
+}
+
+async fn cloud_search(
+    State(state): State<Arc<ServerState>>,
+    Query(query): Query<SearchQuery>,
+) -> ApiResult<Json<Value>> {
+    let source = query.source.clone().unwrap_or_default();
+    provider_search(State(state), Path(source), Query(query)).await
 }
 
 async fn provider_search(
@@ -4689,28 +4816,62 @@ async fn provider_search(
     if keywords.trim().is_empty() {
         return Err(ApiError::bad("Falta el texto de búsqueda"));
     }
+    let keywords = keywords.trim();
+    let path = query.path.unwrap_or_else(|| "/".into());
     match source.as_str() {
         "google_drive" | "gdrive" => {
             let client = ensure_drive(&state).await?;
             let listing = client
-                .search(keywords.trim())
+                .search(keywords)
                 .await
                 .map_err(|e| ApiError::bad(e.to_string()))?;
             Ok(Json(json!({ "path": "search", "entries": listing.entries })))
         }
+        "openlist" => {
+            let client = state
+                .live
+                .lock()
+                .openlist
+                .clone()
+                .ok_or_else(|| ApiError::bad("OpenList no está conectado"))?;
+            let mut entries = client.search("/", keywords, "").await.unwrap_or_default();
+            if entries.is_empty() && path != "/" {
+                entries = client.search(&path, keywords, "").await.unwrap_or_default();
+            }
+            if entries.is_empty() {
+                if let Ok(listing) = client.list_all(&path, "", false).await {
+                    entries = filter_entries_by_query(listing.entries, keywords);
+                }
+            }
+            Ok(Json(json!({ "path": "search", "entries": entries })))
+        }
         "kumoyami" | "kumo" => {
             let client = ensure_kumo(&state).await?;
-            let entries = if query.mode.as_deref() == Some("library") {
-                client
-                    .search_library(keywords.trim())
-                    .await
-                    .map_err(|e| ApiError::bad(e.to_string()))?
+            let library = query.mode.as_deref() == Some("library");
+            let searched = if library {
+                client.search_library(keywords).await
             } else {
-                client
-                    .search_files(keywords.trim())
-                    .await
-                    .map_err(|e| ApiError::bad(e.to_string()))?
+                client.search_files(keywords).await
             };
+            let mut entries = searched.unwrap_or_default();
+            entries.retain(|entry| entry_matches_query(&entry.name, keywords));
+            if entries.is_empty() {
+                let listed = if library {
+                    if path == "library:" || path == "/" || path.is_empty() {
+                        client.list_libraries().await.unwrap_or_default()
+                    } else {
+                        let lib = path.trim_start_matches("library:");
+                        client
+                            .browse_library(lib, None)
+                            .await
+                            .map(|item| item.0)
+                            .unwrap_or_default()
+                    }
+                } else {
+                    client.list_files(&path).await.unwrap_or_default()
+                };
+                entries = filter_entries_by_query(listed, keywords);
+            }
             Ok(Json(json!({ "path": "search", "entries": entries })))
         }
         _ => Err(ApiError::bad("La búsqueda de este proveedor no está disponible")),

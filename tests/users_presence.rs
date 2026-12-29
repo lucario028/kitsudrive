@@ -48,6 +48,7 @@ async fn perfiles_historial_y_presencia_en_vivo() {
         .unwrap();
     let id = created["id"].as_str().unwrap().to_string();
     assert_eq!(created["name"], "LG TV");
+    assert!(created["avatar_color"].as_str().unwrap().starts_with('#'));
 
     let listed: Value = http
         .get(format!("{base}/api/v1/users?client_id=tv-1"))
@@ -172,4 +173,26 @@ async fn perfiles_historial_y_presencia_en_vivo() {
         .unwrap();
     assert_eq!(cleared["folders"].as_array().unwrap().len(), 0);
     assert_eq!(cleared["playback"].as_array().unwrap().len(), 0);
+
+    let painted: Value = http
+        .patch(format!("{base}/api/v1/users/{id}"))
+        .header("Authorization", &auth)
+        .json(&json!({ "name": "Sala", "avatar_color": "#2E7D6F", "avatar_icon": "movie" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(painted["name"], "Sala");
+    assert_eq!(painted["avatar_color"], "#2E7D6F");
+    assert_eq!(painted["avatar_icon"], "movie");
+
+    let deleted = http
+        .delete(format!("{base}/api/v1/users/{id}"))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 200);
 }

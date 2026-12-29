@@ -30,6 +30,7 @@ pub mod server;
 pub mod sessions;
 pub mod space;
 pub mod system_status;
+pub mod updater;
 pub mod users;
 pub mod vault;
 

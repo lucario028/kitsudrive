@@ -67,7 +67,10 @@
           <button type="button" class="icon-btn hidden" id="cloud-link-btn" aria-label="Abrir enlace compartido" title="Abrir enlace"><span class="material-symbols-rounded">add</span></button>
           <button type="button" class="icon-btn hidden" id="view-toggle" aria-label="Cambiar vista"><span class="material-symbols-rounded">grid_view</span></button>
           <button type="button" class="icon-btn hidden" id="sort-toggle" aria-label="Ordenar"><span class="material-symbols-rounded">sort</span></button>
-          <button type="button" class="profile-pill" id="profile-pill" aria-label="Perfil de usuario">Perfil</button>
+          <button type="button" class="profile-pill" id="profile-pill" aria-label="Cambiar de perfil">
+            <span class="profile-avatar" id="profile-pill-avatar">?</span>
+            <span id="profile-pill-name">Perfil</span>
+          </button>
         </div>
         <nav class="nav-desktop" aria-label="Secciones">
           <button data-tab="colas" class="nav-btn active" type="button">Descargas</button>
@@ -93,6 +96,12 @@
         </div>
       </div>
 
+      <div id="drive-select-bar" class="drive-select-bar hidden" role="toolbar" aria-label="Selección de Cloud">
+        <button type="button" class="icon-btn" id="drive-select-clear" aria-label="Quitar selección"><span class="material-symbols-rounded">close</span></button>
+        <strong id="drive-select-count">0 seleccionados</strong>
+        <button class="btn" type="button" id="drive-send">Descargar</button>
+      </div>
+
       <main>
         <section id="tab-colas" class="tab active"></section>
         <section id="tab-drives" class="tab"></section>
@@ -112,6 +121,27 @@
       <button data-tab="actividad" class="nav-btn" type="button"><span class="material-symbols-rounded">sync_alt</span><span>Actividad</span><span class="nav-badge hidden" data-activity-badge>0</span></button>
       <button data-tab="ajustes" class="nav-btn" type="button"><span class="material-symbols-rounded">settings</span><span>Ajustes</span></button>
     </nav>
+  </div>
+
+  <div id="profile-gate" class="profile-gate hidden" role="dialog" aria-modal="true" aria-labelledby="profile-gate-title">
+    <div class="profile-gate-inner">
+      <h1 id="profile-gate-title">¿Quién está viendo?</h1>
+      <div class="profile-grid" id="profile-grid"></div>
+      <button type="button" class="btn ghost" id="profile-manage">Administrar perfiles</button>
+    </div>
+    <div id="profile-editor" class="profile-editor hidden">
+      <form class="card profile-editor-card" id="profile-editor-form">
+        <h2 id="profile-editor-title">Nuevo perfil</h2>
+        <label>Nombre<input class="field" id="profile-editor-name" maxlength="40" autocomplete="off" required></label>
+        <div class="profile-swatches" id="profile-editor-colors" aria-label="Color"></div>
+        <div class="profile-icons" id="profile-editor-icons" aria-label="Avatar"></div>
+        <div class="row">
+          <button class="btn" type="submit">Guardar</button>
+          <button class="btn ghost" type="button" id="profile-editor-cancel">Cancelar</button>
+          <button class="btn danger hidden" type="button" id="profile-editor-delete">Eliminar</button>
+        </div>
+      </form>
+    </div>
   </div>
 
   <div id="extract-banner" class="extract-banner hidden" role="status">
@@ -385,6 +415,22 @@
         </span>
         <input class="switch" type="checkbox" role="switch" id="extract-subfolder" checked>
       </label>
+    </form>
+  </div>
+
+  <div id="download-modal" class="modal hidden">
+    <form id="download-form" class="modal-card">
+      <div class="action-bar">
+        <button class="icon-btn" type="button" id="download-cancel" aria-label="Atrás"><span class="material-symbols-rounded">arrow_back</span></button>
+        <h3>Descargar</h3>
+        <button class="btn" type="submit">Descargar</button>
+      </div>
+      <p id="download-summary"></p>
+      <p class="muted" id="download-size"></p>
+      <label for="download-queue">Cola de destino</label>
+      <select class="field" id="download-queue"></select>
+      <div class="muted" id="download-space"></div>
+      <button class="btn ghost" type="button" id="download-cancel-btn">Cancelar</button>
     </form>
   </div>
 

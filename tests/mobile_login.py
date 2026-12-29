@@ -5,6 +5,8 @@ import os
 import sys
 from playwright.sync_api import sync_playwright
 
+from ensure_profile import ensure_profile
+
 BASE = sys.argv[1]
 TOKEN = sys.argv[2]
 ARTIFACTS = sys.argv[3] if len(sys.argv) > 3 else ""
@@ -138,6 +140,7 @@ def login_token(browser):
     page.fill("#token-input", TOKEN)
     page.click("#gate-form button[type=submit]")
     page.wait_for_selector("#app:not(.hidden)", timeout=15000)
+    ensure_profile(page)
     page.wait_for_function("() => document.querySelector('main .tab.active') && document.querySelector('main').getBoundingClientRect().width > 280")
     check_tabs(page, "token")
     page.evaluate("() => setTab('nas')")
@@ -171,6 +174,7 @@ def login_pair(browser):
     host_page = host.new_page()
     host_page.goto(BASE + "/", wait_until="domcontentloaded")
     host_page.wait_for_selector("#app:not(.hidden)", timeout=15000)
+    ensure_profile(host_page)
     host_page.evaluate(
         """async (code) => {
           const res = await fetch('/api/v1/auth/pair/approve', {
@@ -186,6 +190,7 @@ def login_pair(browser):
         code,
     )
     page.wait_for_selector("#app:not(.hidden)", timeout=12000)
+    ensure_profile(page)
     page.wait_for_function("() => document.querySelector('main').getBoundingClientRect().width > 280")
     check_tabs(page, "pair")
     assert_clean(bag, "pair login")
@@ -205,6 +210,7 @@ def assert_sidebar(browser, width, height, tv):
     page = context.new_page()
     page.goto(BASE + "/", wait_until="domcontentloaded")
     page.wait_for_selector("#app:not(.hidden)", timeout=15000)
+    ensure_profile(page)
     result = page.evaluate(
         """() => {
           const rail = document.querySelector('#nav-rail').getBoundingClientRect();

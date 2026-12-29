@@ -5,6 +5,8 @@ import os
 import sys
 from playwright.sync_api import sync_playwright
 
+from ensure_profile import ensure_profile
+
 BASE = sys.argv[1]
 TOKEN = sys.argv[2]
 VIDEO = sys.argv[3]
@@ -49,6 +51,7 @@ def open_app(browser, width, height, tv):
     page = context.new_page()
     page.goto(BASE + "/", wait_until="domcontentloaded")
     page.wait_for_selector("#app:not(.hidden)", timeout=15000)
+    ensure_profile(page)
     if tv:
         page.wait_for_function("() => document.documentElement.classList.contains('tv')")
     return context, page

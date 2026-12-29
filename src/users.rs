@@ -45,6 +45,10 @@ pub struct PlaybackMark {
     pub updated_at: u64,
 }
 
+pub const AVATAR_COLORS: &[&str] = &[
+    "#5C6BC0", "#2E7D6F", "#C75B6A", "#C48A2A", "#7E57C2", "#00838F", "#00796B", "#0288D1",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserProfile {
     pub id: String,
@@ -61,6 +65,17 @@ pub struct UserProfile {
     pub folders: Vec<FolderVisit>,
     #[serde(default)]
     pub playback: HashMap<String, PlaybackMark>,
+    #[serde(default)]
+    pub avatar_color: String,
+    #[serde(default)]
+    pub avatar_icon: String,
+}
+
+impl UserProfile {
+    pub fn normalize_avatar(&mut self) {
+        self.avatar_color = clean_avatar_color(&self.avatar_color, &self.name);
+        self.avatar_icon = clean_avatar_icon(&self.avatar_icon);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -77,7 +92,10 @@ pub struct UserStore {
 impl UserStore {
     pub fn open(config_dir: &Path) -> Self {
         let path = config_dir.join("users.json");
-        let file = read_users(&path).unwrap_or_default();
+        let mut file = read_users(&path).unwrap_or_default();
+        for user in &mut file.users {
+            user.normalize_avatar();
+        }
         Self {
             path,
             inner: Mutex::new(file),
@@ -85,33 +103,53 @@ impl UserStore {
     }
 
     pub fn list(&self) -> Vec<UserProfile> {
-        self.inner.lock().unwrap().users.clone()
+        let mut users = self.inner.lock().unwrap().users.clone();
+        for user in &mut users {
+            user.normalize_avatar();
+        }
+        users
     }
 
     pub fn get(&self, id: &str) -> Option<UserProfile> {
-        self.inner
+        let mut user = self
+            .inner
             .lock()
             .unwrap()
             .users
             .iter()
             .find(|user| user.id == id)
-            .cloned()
+            .cloned()?;
+        user.normalize_avatar();
+        Some(user)
     }
 
     pub fn find_by_client(&self, client_id: &str) -> Option<UserProfile> {
         if client_id.trim().is_empty() {
             return None;
         }
-        self.inner
+        let mut user = self
+            .inner
             .lock()
             .unwrap()
             .users
             .iter()
             .find(|user| user.client_ids.iter().any(|id| id == client_id))
-            .cloned()
+            .cloned()?;
+        user.normalize_avatar();
+        Some(user)
     }
 
     pub fn create(&self, name: &str, client_id: &str) -> Result<UserProfile, String> {
+        self.create_profile(name, client_id, None, None)
+    }
+
+    pub fn create_profile(
+        &self,
+        name: &str,
+        client_id: &str,
+        avatar_color: Option<&str>,
+        avatar_icon: Option<&str>,
+    ) -> Result<UserProfile, String> {
         let name = clean_name(name)?;
         let mut inner = self.inner.lock().unwrap();
         let client_id = client_id.trim();
@@ -121,16 +159,19 @@ impl UserStore {
             }
         }
         let now = unix_now();
-        let user = UserProfile {
+        let mut user = UserProfile {
             id: Uuid::new_v4().to_string(),
-            name,
+            name: name.clone(),
             client_ids: client_list(client_id),
             created_at: now,
             updated_at: now,
             last_location: LastLocation::default(),
             folders: Vec::new(),
             playback: HashMap::new(),
+            avatar_color: clean_avatar_color(avatar_color.unwrap_or(""), &name),
+            avatar_icon: clean_avatar_icon(avatar_icon.unwrap_or("")),
         };
+        user.normalize_avatar();
         inner.users.push(user.clone());
         self.persist(&inner)?;
         Ok(user)
@@ -142,7 +183,25 @@ impl UserStore {
         name: Option<&str>,
         client_id: Option<&str>,
     ) -> Result<UserProfile, String> {
+        self.update_profile(id, name, client_id, None, None)
+    }
+
+    pub fn update_profile(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        client_id: Option<&str>,
+        avatar_color: Option<&str>,
+        avatar_icon: Option<&str>,
+    ) -> Result<UserProfile, String> {
         let mut inner = self.inner.lock().unwrap();
+        if let Some(client_id) = client_id.map(str::trim).filter(|value| !value.is_empty()) {
+            for other in inner.users.iter_mut() {
+                if other.id != id {
+                    other.client_ids.retain(|item| item != client_id);
+                }
+            }
+        }
         let user = inner
             .users
             .iter_mut()
@@ -151,29 +210,33 @@ impl UserStore {
         if let Some(name) = name {
             user.name = clean_name(name)?;
         }
+        if let Some(color) = avatar_color {
+            user.avatar_color = clean_avatar_color(color, &user.name);
+        }
+        if let Some(icon) = avatar_icon {
+            user.avatar_icon = clean_avatar_icon(icon);
+        }
         if let Some(client_id) = client_id.map(str::trim).filter(|value| !value.is_empty()) {
-            for other in inner.users.iter_mut() {
-                if other.id != id {
-                    other.client_ids.retain(|item| item != client_id);
-                }
-            }
-            let user = inner
-                .users
-                .iter_mut()
-                .find(|user| user.id == id)
-                .ok_or_else(|| "No existe ese perfil".to_string())?;
             if !user.client_ids.iter().any(|item| item == client_id) {
                 user.client_ids.push(client_id.to_string());
             }
-            user.updated_at = unix_now();
-            let cloned = user.clone();
-            self.persist(&inner)?;
-            return Ok(cloned);
         }
+        user.normalize_avatar();
         user.updated_at = unix_now();
         let cloned = user.clone();
         self.persist(&inner)?;
         Ok(cloned)
+    }
+
+    pub fn delete(&self, id: &str) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap();
+        let before = inner.users.len();
+        inner.users.retain(|user| user.id != id);
+        if inner.users.len() == before {
+            return Err("No existe ese perfil".into());
+        }
+        self.persist(&inner)?;
+        Ok(())
     }
 
     pub fn record_folder(
@@ -339,6 +402,29 @@ impl UserStore {
     }
 }
 
+fn clean_avatar_color(color: &str, name: &str) -> String {
+    let color = color.trim();
+    if AVATAR_COLORS.iter().any(|item| item.eq_ignore_ascii_case(color)) {
+        return color.to_ascii_uppercase();
+    }
+    let mut hash = 0usize;
+    for byte in name.as_bytes() {
+        hash = hash.wrapping_mul(31).wrapping_add(*byte as usize);
+    }
+    AVATAR_COLORS[hash % AVATAR_COLORS.len()].to_string()
+}
+
+fn clean_avatar_icon(icon: &str) -> String {
+    let icon = icon.trim();
+    if icon.is_empty() {
+        return String::new();
+    }
+    icon.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+        .take(32)
+        .collect()
+}
+
 fn clean_name(name: &str) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
@@ -418,11 +504,33 @@ mod tests {
         assert_eq!(saved.last_location.last_file, "cap.mkv");
         assert_eq!(saved.playback["disco1/Anime/cap.mkv"].position_sec, 872.0);
         assert_eq!(again.find_by_client("cliente-1").unwrap().name, "LG TV");
+        assert!(!saved.avatar_color.is_empty());
         again
             .record_folder(&user.id, "disco1", "HGST", "disco1/Peliculas", "Peliculas")
             .unwrap();
         let moved = again.get(&user.id).unwrap();
         assert_eq!(moved.last_location.path, "disco1/Peliculas");
         assert!(moved.last_location.last_file.is_empty());
+    }
+
+    #[test]
+    fn perfiles_viejos_reciben_avatar_y_se_pueden_borrar() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("users.json");
+        std::fs::write(
+            &path,
+            r#"{"users":[{"id":"viejo","name":"Luk","client_ids":[],"created_at":1,"updated_at":1}]}"#,
+        )
+        .unwrap();
+        let store = UserStore::open(dir.path());
+        let loaded = store.get("viejo").unwrap();
+        assert!(AVATAR_COLORS.contains(&loaded.avatar_color.as_str()));
+        let created = store
+            .create_profile("Mora", "cli", Some("#c75b6a"), Some("star"))
+            .unwrap();
+        assert_eq!(created.avatar_color, "#C75B6A");
+        assert_eq!(created.avatar_icon, "star");
+        store.delete(&created.id).unwrap();
+        assert!(store.get(&created.id).is_none());
     }
 }

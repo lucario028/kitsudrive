@@ -6,6 +6,8 @@ import sys
 import time
 from playwright.sync_api import sync_playwright
 
+from ensure_profile import ensure_profile
+
 BASE = sys.argv[1]
 TOKEN = sys.argv[2]
 VIDEO = sys.argv[3]
@@ -38,6 +40,7 @@ def open_app(browser):
     if last_error:
         raise last_error
     page.wait_for_selector("#app:not(.hidden)", timeout=15000)
+    ensure_profile(page)
     return context, page
 
 
