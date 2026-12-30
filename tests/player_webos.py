@@ -109,7 +109,7 @@ def main():
               real: playerRealTime(),
               clock: document.getElementById('player-time').textContent,
               src: document.getElementById('player-video').currentSrc || document.getElementById('player-video').src,
-              tick: !!state.playerSubTick,
+              tick: !!(state.playerSubTick || state.playerSubFrame != null),
             })"""
         )
         assert resumed["start"] > 0.4, resumed

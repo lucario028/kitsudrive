@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 pub const VAAPI_DEVICE: &str = "/dev/dri/renderD128";
 pub const SUBTITLE_CACHE_DIR: &str = "/tmp/openlist-descargas-subs";
 const SUBTITLE_CACHE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+const SUBTITLE_CACHE_VERSION: &str = "subs-v2";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VideoInfo {
@@ -30,6 +31,7 @@ pub struct VideoInfo {
     pub color_space: String,
     pub color_transfer: String,
     pub color_primaries: String,
+    pub start_time: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -45,6 +47,7 @@ pub struct AudioTrack {
     pub language: String,
     pub title: String,
     pub label: String,
+    pub start_time: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,6 +62,7 @@ pub struct SubtitleTrack {
     pub source: String,
     pub file: Option<String>,
     pub playable: bool,
+    pub start_time: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,6 +74,7 @@ pub struct MediaTracks {
     pub file_size_bytes: u64,
     pub total_bitrate_bps: u64,
     pub duration_secs: f64,
+    pub start_time: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +145,7 @@ pub fn probe_tracks(path: &Path) -> Result<MediaTracks, String> {
 
 pub fn tracks_from_probe(value: &Value) -> MediaTracks {
     let duration = parse_f64(value.pointer("/format/duration")).unwrap_or(0.0);
+    let format_start = parse_f64(value.pointer("/format/start_time")).unwrap_or(0.0);
     let file_size_bytes = parse_u64(value.pointer("/format/size")).unwrap_or(0);
     let total_bitrate_bps = parse_u64(value.pointer("/format/bit_rate")).unwrap_or(0);
     let container = container_from_name(
@@ -171,6 +177,7 @@ pub fn tracks_from_probe(value: &Value) -> MediaTracks {
         let stream_index = stream.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let language = tag(stream, "language");
         let title = tag(stream, "title");
+        let start_time = parse_f64(stream.get("start_time")).unwrap_or(0.0);
         match codec_type {
             "video" if video.is_none() => {
                 let width = stream.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -212,6 +219,7 @@ pub fn tracks_from_probe(value: &Value) -> MediaTracks {
                     color_transfer,
                     pix_fmt,
                     codec,
+                    start_time,
                 });
             }
             "audio" => {
@@ -236,6 +244,7 @@ pub fn tracks_from_probe(value: &Value) -> MediaTracks {
                     channels,
                     language,
                     title,
+                    start_time,
                 });
                 audio_index += 1;
             }
@@ -259,6 +268,7 @@ pub fn tracks_from_probe(value: &Value) -> MediaTracks {
                     source: "embedded".into(),
                     file: None,
                     playable,
+                    start_time,
                 });
                 subtitle_index += 1;
             }
@@ -273,6 +283,7 @@ pub fn tracks_from_probe(value: &Value) -> MediaTracks {
         file_size_bytes,
         total_bitrate_bps,
         duration_secs: duration,
+        start_time: format_start,
     }
 }
 
@@ -326,6 +337,7 @@ pub fn external_subtitles(video: &Path) -> Vec<SubtitleTrack> {
                 source: "external".into(),
                 file: Some(name),
                 playable: true,
+                start_time: 0.0,
             }
         })
         .collect()
@@ -632,6 +644,95 @@ pub fn subtitle_args_file(path: &Path) -> Vec<String> {
     ]
 }
 
+/// Desfase para alinear subtítulos con el cero del video/audio seleccionado.
+/// ffmpeg entrega el WebVTT relativo al inicio de la pista de subtítulos, y el
+/// remux pone en cero el inicio de las pistas seleccionadas.
+pub fn subtitle_sync_offset(
+    tracks: &MediaTracks,
+    audio_index: usize,
+    source: &str,
+    subtitle_index: usize,
+) -> f64 {
+    let playback_zero = playback_start_time(tracks, audio_index);
+    let subtitle_zero = if source == "external" {
+        tracks.start_time
+    } else {
+        tracks
+            .subtitle_tracks
+            .iter()
+            .find(|track| track.source == "embedded" && track.index == subtitle_index)
+            .map(|track| track.start_time)
+            .unwrap_or(tracks.start_time)
+    };
+    let offset = playback_zero - subtitle_zero;
+    if offset.abs() < 0.02 {
+        0.0
+    } else {
+        offset
+    }
+}
+
+fn playback_start_time(tracks: &MediaTracks, audio_index: usize) -> f64 {
+    let video = tracks.video.as_ref().map(|video| video.start_time);
+    let audio = tracks
+        .audio_tracks
+        .iter()
+        .find(|track| track.index == audio_index)
+        .map(|track| track.start_time);
+    match (video, audio) {
+        (Some(video), Some(audio)) => video.min(audio),
+        (Some(video), None) => video,
+        (None, Some(audio)) => audio,
+        (None, None) => tracks.start_time,
+    }
+}
+
+pub fn align_webvtt(input: &[u8], offset: f64) -> Vec<u8> {
+    if !offset.is_finite() || offset.abs() < 0.001 {
+        return input.to_vec();
+    }
+    let text = String::from_utf8_lossy(input);
+    let mut out = String::new();
+    let mut skipping = false;
+    for line in text.lines() {
+        if let Some((left, right)) = line.split_once("-->") {
+            let start_ts = parse_vtt_time(left.trim());
+            let end_ts = parse_vtt_time(right.split_whitespace().next().unwrap_or(""));
+            if let (Some(cue_start), Some(cue_end)) = (start_ts, end_ts) {
+                let shifted_start = cue_start - offset;
+                let shifted_end = cue_end - offset;
+                if shifted_end <= 0.0 {
+                    skipping = true;
+                    continue;
+                }
+                skipping = false;
+                let rest = right
+                    .split_whitespace()
+                    .skip(1)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let start_label = format_vtt_time(shifted_start.max(0.0));
+                let end_label = format_vtt_time(shifted_end.max(0.0));
+                if rest.is_empty() {
+                    out.push_str(&format!("{start_label} --> {end_label}\n"));
+                } else {
+                    out.push_str(&format!("{start_label} --> {end_label} {rest}\n"));
+                }
+                continue;
+            }
+        }
+        if skipping {
+            if line.trim().is_empty() {
+                skipping = false;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
 pub fn shift_webvtt(input: &[u8], start: f64) -> Vec<u8> {
     if start <= 0.0 {
         return input.to_vec();
@@ -777,7 +878,20 @@ pub fn normalize_webvtt(input: &[u8]) -> Vec<u8> {
             lines.clear();
         }
     };
+    let mut skipping_block = false;
     for line in text.lines() {
+        let trimmed = line.trim();
+        if skipping_block {
+            if trimmed.is_empty() {
+                skipping_block = false;
+            }
+            continue;
+        }
+        if trimmed == "STYLE" || trimmed.starts_with("STYLE ") || trimmed == "NOTE" || trimmed.starts_with("NOTE ") || trimmed == "REGION" {
+            flush(&mut cues, &mut current_time, &mut current_text);
+            skipping_block = true;
+            continue;
+        }
         if let Some((left, right)) = split_timing_line(line) {
             flush(&mut cues, &mut current_time, &mut current_text);
             let start = parse_vtt_time(left);
@@ -790,10 +904,15 @@ pub fn normalize_webvtt(input: &[u8]) -> Vec<u8> {
             continue;
         }
         if current_time.is_some() {
-            current_text.push(line.to_string());
+            if trimmed.is_empty() {
+                flush(&mut cues, &mut current_time, &mut current_text);
+            } else {
+                current_text.push(line.to_string());
+            }
         }
     }
     flush(&mut cues, &mut current_time, &mut current_text);
+    let cues = dedupe_overlapping_cues(cues);
     let mut out = String::from("WEBVTT\n\n");
     for cue in cues {
         out.push_str(&cue);
@@ -1139,6 +1258,7 @@ fn subtitle_cache_target(
         let path = resolve_external_subtitle(video, name)?;
         let codec = external_subtitle_codec(name).to_string();
         let key = cache_file_name(&[
+            SUBTITLE_CACHE_VERSION,
             &file_stamp(video),
             &file_stamp(&path),
             "external",
@@ -1160,6 +1280,7 @@ fn subtitle_cache_target(
         .stream_index
         .ok_or_else(|| "La pista incrustada no tiene índice".to_string())?;
     let key = cache_file_name(&[
+        SUBTITLE_CACHE_VERSION,
         &file_stamp(video),
         "embedded",
         &index.to_string(),
@@ -1199,9 +1320,12 @@ fn extract_subtitle_bytes(
             let dir = subtitle_cache_dir();
             let _ = fs::create_dir_all(&dir);
             let tmp = dir.join(format!(
-                "extract-{}-{}.ass",
+                "extract-{}-{}-{}-{}.ass",
                 std::process::id(),
-                stream_index
+                stream_index,
+                subtitle_temp_nonce(),
+                cache_file_name(&[&video.display().to_string(), &stream_index.to_string()])
+                    .trim_end_matches(".vtt")
             ));
             if fs::write(&tmp, &ass).is_ok() {
                 let converted = convert_subtitle(&subtitle_args_file(&tmp));
@@ -1224,37 +1348,104 @@ fn split_timing_line(line: &str) -> Option<(&str, &str)> {
     }
 }
 
+fn subtitle_temp_nonce() -> u64 {
+    static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn clean_subtitle_text(input: &str) -> String {
-    if input.contains("{\\p1}") || input.contains("{\\p2}") || input.contains("{\\p3}") || input.contains("{\\p4}")
-    {
-        return String::new();
-    }
-    let mut text = input.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ");
-    let mut cleaned = String::new();
+    let text = input.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ");
+    let mut visible = String::new();
+    let mut drawing = false;
+    let mut invisible = false;
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '{' {
+            let mut tag = String::new();
             for next in chars.by_ref() {
                 if next == '}' {
                     break;
                 }
+                tag.push(next);
             }
+            apply_ass_tag(&tag, &mut drawing, &mut invisible);
             continue;
         }
-        cleaned.push(ch);
+        if drawing || invisible {
+            continue;
+        }
+        visible.push(ch);
     }
-    text = cleaned;
-    let lines: Vec<String> = text
-        .lines()
-        .map(|line| line.trim().to_string())
-        .filter(|line| !line.is_empty())
+    let mut lines = Vec::new();
+    for line in visible.lines() {
+        let line = line.trim();
+        if line.is_empty() || is_ass_drawing(line) {
+            continue;
+        }
+        if lines.last().map(|prev: &String| prev == line).unwrap_or(false) {
+            continue;
+        }
+        if lines.iter().any(|prev| prev == line) {
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+    lines.join("\n")
+}
+
+fn apply_ass_tag(tag: &str, drawing: &mut bool, invisible: &mut bool) {
+    let lower = tag.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(pos) = rest.find('\\') {
+        rest = &rest[pos + 1..];
+        if let Some(level) = rest.strip_prefix('p') {
+            let digits: String = level.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            if let Ok(value) = digits.parse::<i32>() {
+                *drawing = value > 0;
+            }
+        }
+        if rest.starts_with("alpha") || rest.starts_with("1a") || rest.starts_with("2a") || rest.starts_with("3a") || rest.starts_with("4a") {
+            if ass_alpha_hidden(rest) {
+                *invisible = true;
+            } else if rest.contains("&h00") || rest.ends_with('0') {
+                *invisible = false;
+            }
+        }
+    }
+}
+
+fn ass_alpha_hidden(tag: &str) -> bool {
+    let Some(start) = tag.find("&h") else {
+        return false;
+    };
+    let hex: String = tag[start + 2..]
+        .chars()
+        .take_while(|ch| ch.is_ascii_hexdigit())
         .collect();
-    let joined = lines.join("\n");
-    if is_ass_drawing(&joined) {
-        String::new()
-    } else {
-        joined
+    u8::from_str_radix(&hex, 16).ok() == Some(0xff)
+}
+
+fn dedupe_overlapping_cues(cues: Vec<String>) -> Vec<String> {
+    let mut kept: Vec<(f64, f64, String, String)> = Vec::new();
+    for cue in cues {
+        let mut lines = cue.lines();
+        let Some(timing) = lines.next() else {
+            continue;
+        };
+        let text = lines.collect::<Vec<_>>().join("\n");
+        let Some((left, right)) = timing.split_once("-->") else {
+            continue;
+        };
+        let start = parse_vtt_time(left.trim()).unwrap_or(0.0);
+        let end = parse_vtt_time(right.split_whitespace().next().unwrap_or("")).unwrap_or(0.0);
+        if kept.iter().any(|(prev_start, prev_end, prev_text, _)| {
+            prev_text == &text && start < *prev_end && end > *prev_start
+        }) {
+            continue;
+        }
+        kept.push((start, end, text, cue));
     }
+    kept.into_iter().map(|(_, _, _, cue)| cue).collect()
 }
 
 fn is_ass_drawing(text: &str) -> bool {
@@ -1782,5 +1973,61 @@ mod tests {
         assert!(!cleaned.contains("m 0 0 l 10 0"), "{cleaned}");
         assert!(cleaned.contains("00:00:01.000 --> 00:00:04.000"), "{cleaned}");
         assert!(cleaned.contains("00:00:09.000 --> 00:00:12.500"), "{cleaned}");
+    }
+
+    #[test]
+    fn limpia_dibujos_ass_mezclados_y_capas_invisibles() {
+        let raw = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n{\\p1}m 0 0 l 40 0{\\p0}Hola\n\n00:00:03.000 --> 00:00:05.000\n{\\alpha&HFF&}Oculto\n\n00:00:05.000 --> 00:00:07.000\nVisible\nVisible\n\n00:00:06.000 --> 00:00:08.000\nVisible\n";
+        let cleaned = String::from_utf8(normalize_webvtt(raw.as_bytes())).unwrap();
+        assert!(cleaned.contains("Hola"), "{cleaned}");
+        assert!(!cleaned.contains("m 0 0"), "{cleaned}");
+        assert!(!cleaned.contains("Oculto"), "{cleaned}");
+        assert_eq!(cleaned.matches("Visible").count(), 1, "{cleaned}");
+        assert!(cleaned.contains("00:00:01.000 --> 00:00:03.000"), "{cleaned}");
+    }
+
+    #[test]
+    fn respeta_bloques_style_e_identificadores_vtt() {
+        let raw = "WEBVTT\n\nSTYLE\n::cue { color: lime }\n\nintro\n00:00:01.000 --> 00:00:02.000\nUno\n\nsegunda\n00:00:03.000 --> 00:00:04.000\nDos\n";
+        let cleaned = String::from_utf8(normalize_webvtt(raw.as_bytes())).unwrap();
+        assert!(cleaned.contains("Uno"), "{cleaned}");
+        assert!(cleaned.contains("Dos"), "{cleaned}");
+        assert!(!cleaned.contains("STYLE"), "{cleaned}");
+        assert!(!cleaned.contains("::cue"), "{cleaned}");
+        assert!(!cleaned.contains("intro"), "{cleaned}");
+        assert!(!cleaned.contains("segunda"), "{cleaned}");
+        let uno = cleaned.find("Uno").unwrap();
+        let dos_time = cleaned.find("00:00:03.000").unwrap();
+        assert!(uno < dos_time, "{cleaned}");
+    }
+
+    #[test]
+    fn offset_de_subtitulos_sigue_el_inicio_del_video_seleccionado() {
+        let mut tracks = tracks_from_probe(&serde_json::json!({
+            "format": { "start_time": "0.000000", "duration": "10" },
+            "streams": [
+                { "index": 0, "codec_type": "video", "codec_name": "h264", "start_time": "2.000000", "width": 320, "height": 240 },
+                { "index": 1, "codec_type": "audio", "codec_name": "aac", "start_time": "2.000000", "channels": 2 },
+                { "index": 2, "codec_type": "audio", "codec_name": "aac", "start_time": "0.000000", "channels": 2 },
+                { "index": 3, "codec_type": "subtitle", "codec_name": "subrip", "start_time": "0.000000" }
+            ]
+        }));
+        assert!((subtitle_sync_offset(&tracks, 0, "embedded", 0) - 2.0).abs() < 0.001);
+        tracks.video.as_mut().unwrap().start_time = 3.0;
+        tracks.audio_tracks[0].start_time = 3.0;
+        tracks.subtitle_tracks[0].start_time = 1.0;
+        tracks.start_time = 3.0;
+        assert!((subtitle_sync_offset(&tracks, 0, "embedded", 0) - 2.0).abs() < 0.001);
+        tracks.video.as_mut().unwrap().start_time = 10.0;
+        tracks.audio_tracks[0].start_time = 10.0;
+        tracks.subtitle_tracks[0].start_time = 10.0;
+        tracks.start_time = 10.0;
+        assert_eq!(subtitle_sync_offset(&tracks, 0, "embedded", 0), 0.0);
+        let shifted = String::from_utf8(align_webvtt(
+            b"WEBVTT\n\n00:00:04.000 --> 00:00:05.000\nCue\n",
+            2.0,
+        ))
+        .unwrap();
+        assert!(shifted.contains("00:00:02.000 --> 00:00:03.000"), "{shifted}");
     }
 }

@@ -1593,6 +1593,7 @@ struct SubtitleQuery {
     index: Option<usize>,
     file: Option<String>,
     start: Option<f64>,
+    audio: Option<usize>,
     token: Option<String>,
 }
 
@@ -1661,9 +1662,13 @@ async fn nas_media_subtitle(
     let video = media_file(&state, &query.path)?;
     let source = query.source.clone().unwrap_or_else(|| "embedded".into());
     let index = query.index.unwrap_or(0);
+    let audio = query.audio.unwrap_or(0);
     let file = query.file.clone();
     let body = tokio::task::spawn_blocking(move || {
-        media::load_subtitle_vtt(&video, &source, index, file.as_deref())
+        let tracks = media::probe_tracks(&video)?;
+        let offset = media::subtitle_sync_offset(&tracks, audio, &source, index);
+        let body = media::load_subtitle_vtt(&video, &source, index, file.as_deref())?;
+        Ok::<Vec<u8>, String>(media::align_webvtt(&body, offset))
     })
     .await
     .map_err(|e| ApiError::bad(e.to_string()))?
