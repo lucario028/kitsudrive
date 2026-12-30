@@ -381,6 +381,18 @@ pub fn browser_audio_copy_profile(codec: &str, profile: &str) -> bool {
     }
 }
 
+/// En el navegador nativo de webOS, un AAC sin perfil o con perfil `unknown`
+/// también se recodifica a AAC-LC. El resto de clientes sigue copiando ese AAC.
+pub fn webos_audio_copy_profile(codec: &str, profile: &str) -> bool {
+    if codec.trim().eq_ignore_ascii_case("aac") {
+        let profile = profile.trim().to_ascii_lowercase();
+        if profile.is_empty() || profile == "unknown" {
+            return false;
+        }
+    }
+    browser_audio_copy_profile(codec, profile)
+}
+
 fn aac_profile_is_lc(profile: &str) -> bool {
     let profile = profile.trim().to_ascii_lowercase();
     if profile.is_empty() || profile == "unknown" || profile == "lc" {
@@ -422,7 +434,28 @@ pub fn remux_args(
     audio_profile: &str,
     start: f64,
 ) -> Vec<String> {
-    let mut args = ffmpeg_stream_prefix();
+    remux_args_for(path, audio_index, audio_codec, audio_profile, start, false)
+}
+
+pub fn remux_args_webos(
+    path: &Path,
+    audio_index: usize,
+    audio_codec: &str,
+    audio_profile: &str,
+    start: f64,
+) -> Vec<String> {
+    remux_args_for(path, audio_index, audio_codec, audio_profile, start, true)
+}
+
+fn remux_args_for(
+    path: &Path,
+    audio_index: usize,
+    audio_codec: &str,
+    audio_profile: &str,
+    start: f64,
+    webos: bool,
+) -> Vec<String> {
+    let mut args = stream_prefix(webos);
     if start > 0.0 {
         args.push("-ss".into());
         args.push(format_start(start));
@@ -439,7 +472,12 @@ pub fn remux_args(
         "-sn".into(),
         "-dn".into(),
     ]);
-    if browser_audio_copy_profile(audio_codec, audio_profile) {
+    let copy_audio = if webos {
+        webos_audio_copy_profile(audio_codec, audio_profile)
+    } else {
+        browser_audio_copy_profile(audio_codec, audio_profile)
+    };
+    if copy_audio {
         args.extend(["-c:a".into(), "copy".into()]);
     } else {
         args.extend([
@@ -453,12 +491,20 @@ pub fn remux_args(
             "192k".into(),
         ]);
     }
-    args.extend(mp4_pipe_args());
+    args.extend(mp4_pipe_args_for(webos));
     args
 }
 
 pub fn vaapi_args(path: &Path, audio_index: usize, start: f64) -> Vec<String> {
-    let mut args = ffmpeg_stream_prefix();
+    vaapi_args_for(path, audio_index, start, false)
+}
+
+pub fn vaapi_args_webos(path: &Path, audio_index: usize, start: f64) -> Vec<String> {
+    vaapi_args_for(path, audio_index, start, true)
+}
+
+fn vaapi_args_for(path: &Path, audio_index: usize, start: f64, webos: bool) -> Vec<String> {
+    let mut args = stream_prefix(webos);
     args.extend([
         "-hwaccel".into(),
         "vaapi".into(),
@@ -491,12 +537,20 @@ pub fn vaapi_args(path: &Path, audio_index: usize, start: f64) -> Vec<String> {
         "-sn".into(),
         "-dn".into(),
     ]);
-    args.extend(mp4_pipe_args());
+    args.extend(mp4_pipe_args_for(webos));
     args
 }
 
 pub fn software_args(path: &Path, audio_index: usize, start: f64) -> Vec<String> {
-    let mut args = ffmpeg_stream_prefix();
+    software_args_for(path, audio_index, start, false)
+}
+
+pub fn software_args_webos(path: &Path, audio_index: usize, start: f64) -> Vec<String> {
+    software_args_for(path, audio_index, start, true)
+}
+
+fn software_args_for(path: &Path, audio_index: usize, start: f64, webos: bool) -> Vec<String> {
+    let mut args = stream_prefix(webos);
     if start > 0.0 {
         args.push("-ss".into());
         args.push(format_start(start));
@@ -523,7 +577,7 @@ pub fn software_args(path: &Path, audio_index: usize, start: f64) -> Vec<String>
         "-sn".into(),
         "-dn".into(),
     ]);
-    args.extend(mp4_pipe_args());
+    args.extend(mp4_pipe_args_for(webos));
     args
 }
 
@@ -762,6 +816,80 @@ fn ffmpeg_stream_prefix() -> Vec<String> {
     ]
 }
 
+fn ffmpeg_webos_stream_prefix() -> Vec<String> {
+    vec![
+        "-hide_banner".into(),
+        "-nostdin".into(),
+        "-nostats".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-fflags".into(),
+        "+genpts+discardcorrupt".into(),
+    ]
+}
+
+fn stream_prefix(webos: bool) -> Vec<String> {
+    if webos {
+        ffmpeg_webos_stream_prefix()
+    } else {
+        ffmpeg_stream_prefix()
+    }
+}
+
+/// Fotograma clave en `at` o el inmediatamente anterior. Si ffprobe falla, devuelve `at`.
+pub fn keyframe_at_or_before(path: &Path, at: f64) -> f64 {
+    let at = if at.is_finite() { at.max(0.0) } else { 0.0 };
+    if at <= 0.05 {
+        return 0.0;
+    }
+    let interval = format!("0%{at:.3}");
+    let output = Command::new(ffprobe_bin())
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-read_intervals",
+            &interval,
+            "-show_entries",
+            "packet=pts_time,dts_time,flags",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output();
+    let Ok(output) = output else {
+        return at;
+    };
+    if !output.status.success() {
+        return at;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut best: Option<f64> = None;
+    for line in text.lines() {
+        let mut parts = line.split(',');
+        let pts = parts.next().unwrap_or("").trim();
+        let dts = parts.next().unwrap_or("").trim();
+        let flags = parts.next().unwrap_or("").trim();
+        if !flags.contains('K') {
+            continue;
+        }
+        let stamp = pts
+            .parse::<f64>()
+            .ok()
+            .or_else(|| dts.parse::<f64>().ok())
+            .filter(|value| value.is_finite());
+        let Some(stamp) = stamp else {
+            continue;
+        };
+        if stamp <= at + 0.05 && best.map(|prev| stamp >= prev).unwrap_or(true) {
+            best = Some(stamp.max(0.0));
+        }
+    }
+    best.unwrap_or(at)
+}
+
 /// Argumentos HLS para Safari/iPadOS. Remux copia el video a MPEG-TS Annex B
 /// y marca HEVC como `hvc1`. El modo compatible recodifica a H.264.
 pub fn hls_args(
@@ -876,6 +1004,23 @@ fn mp4_pipe_args() -> Vec<String> {
         "0".into(),
         "-flush_packets".into(),
         "1".into(),
+        "-f".into(),
+        "mp4".into(),
+        "-movflags".into(),
+        "frag_keyframe+empty_moov+default_base_moof".into(),
+        "pipe:1".into(),
+    ]
+}
+
+fn mp4_pipe_args_for(webos: bool) -> Vec<String> {
+    if !webos {
+        return mp4_pipe_args();
+    }
+    vec![
+        "-avoid_negative_ts".into(),
+        "make_zero".into(),
+        "-max_muxing_queue_size".into(),
+        "4096".into(),
         "-f".into(),
         "mp4".into(),
         "-movflags".into(),
@@ -1514,6 +1659,45 @@ mod tests {
         assert!(!browser_audio_copy_profile("aac", "HE-AAC"));
         assert!(browser_audio_copy_profile("aac", "LC"));
         assert!(browser_audio_copy("aac"));
+        assert!(browser_audio_copy_profile("aac", ""));
+        assert!(browser_audio_copy_profile("aac", "unknown"));
+    }
+
+    #[test]
+    fn perfil_webos_omite_flags_agresivos_y_recodifica_aac_desconocido() {
+        let path = Path::new("/nas/peli.mkv");
+        let normal = remux_args(path, 0, "aac", "LC", 0.0);
+        assert!(normal.windows(2).any(|w| w == ["-thread_queue_size", "1024"]));
+        assert!(normal.windows(2).any(|w| w == ["-flush_packets", "1"]));
+        assert!(normal.windows(2).any(|w| w == ["-max_interleave_delta", "0"]));
+        assert!(normal.windows(2).any(|w| w == ["-c:a", "copy"]));
+
+        let webos = remux_args_webos(path, 0, "aac", "LC", 12.0);
+        assert!(webos.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(webos.windows(2).any(|w| w == ["-ss", "12.000"]));
+        assert!(!webos.iter().any(|arg| arg == "-thread_queue_size"));
+        assert!(!webos.iter().any(|arg| arg == "-flush_packets"));
+        assert!(!webos.iter().any(|arg| arg == "-max_interleave_delta"));
+        assert!(webos.windows(2).any(|w| w == ["-c:a", "copy"]));
+
+        let unknown = remux_args_webos(path, 0, "aac", "unknown", 0.0);
+        assert!(unknown.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(unknown.windows(2).any(|w| w == ["-profile:a", "aac_low"]));
+        assert!(!unknown.windows(2).any(|w| w == ["-c:a", "copy"]));
+        let empty = remux_args_webos(path, 0, "aac", "", 0.0);
+        assert!(empty.windows(2).any(|w| w == ["-profile:a", "aac_low"]));
+        let he = remux_args_webos(path, 0, "aac", "HE-AAC", 0.0);
+        assert!(he.windows(2).any(|w| w == ["-profile:a", "aac_low"]));
+        assert!(!webos_audio_copy_profile("aac", ""));
+        assert!(!webos_audio_copy_profile("aac", "unknown"));
+        assert!(webos_audio_copy_profile("aac", "LC"));
+
+        let soft = software_args_webos(path, 0, 4.0);
+        assert!(!soft.iter().any(|arg| arg == "-flush_packets"));
+        assert!(soft.windows(2).any(|w| w == ["-c:v", "libx264"]));
+        let still_default = software_args(path, 0, 4.0);
+        assert!(still_default.windows(2).any(|w| w == ["-flush_packets", "1"]));
+        assert!(still_default.windows(2).any(|w| w == ["-thread_queue_size", "1024"]));
     }
 
     #[test]

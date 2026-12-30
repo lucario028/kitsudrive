@@ -466,6 +466,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/system/status", get(system_status_alias))
         .route("/api/v1/nas/media/subtitle", get(nas_media_subtitle))
         .route("/api/v1/nas/media/stream", get(nas_media_stream))
+        .route("/api/v1/nas/media/keyframe", get(nas_media_keyframe))
         .route(
             "/api/v1/stream/pretranscode/:id/file",
             get(pretranscode_file),
@@ -580,7 +581,7 @@ fn add_cors(headers: &mut HeaderMap) {
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
         HeaderValue::from_static(
-            "Content-Range, Accept-Ranges, Content-Length, Content-Disposition, X-Media-Mode",
+            "Content-Range, Accept-Ranges, Content-Length, Content-Disposition, X-Media-Mode, X-Kitsu-Actual-Start",
         ),
     );
 }
@@ -1602,6 +1603,29 @@ struct StreamQuery {
     mode: Option<String>,
     start: Option<f64>,
     token: Option<String>,
+    client: Option<String>,
+    remux_resume: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct KeyframeQuery {
+    path: String,
+    at: Option<f64>,
+    token: Option<String>,
+}
+
+fn client_is_webos(client: Option<&str>) -> bool {
+    client
+        .map(|value| value.trim().eq_ignore_ascii_case("webos"))
+        .unwrap_or(false)
+}
+
+fn query_flag(value: Option<&str>) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    let value = value.trim().to_ascii_lowercase();
+    matches!(value.as_str(), "1" | "true" | "yes")
 }
 
 #[derive(Deserialize)]
@@ -1653,6 +1677,22 @@ async fn nas_media_subtitle(
         .map_err(|e| ApiError::bad(e.to_string()))
 }
 
+async fn nas_media_keyframe(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<KeyframeQuery>,
+) -> ApiResult<Json<Value>> {
+    if !bearer_ok(&state.token, &headers, query.token.as_deref()) {
+        return Err(ApiError::unauthorized());
+    }
+    let path = media_file(&state, &query.path)?;
+    let at = query.at.unwrap_or(0.0).max(0.0);
+    let start = tokio::task::spawn_blocking(move || media::keyframe_at_or_before(&path, at))
+        .await
+        .map_err(|e| ApiError::bad(e.to_string()))?;
+    Ok(Json(json!({ "start": start })))
+}
+
 async fn nas_media_stream(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -1663,7 +1703,9 @@ async fn nas_media_stream(
     }
     let path = media_file(&state, &query.path)?;
     let audio_index = query.audio.unwrap_or(0);
-    let start = query.start.unwrap_or(0.0).max(0.0);
+    let mut start = query.start.unwrap_or(0.0).max(0.0);
+    let webos = client_is_webos(query.client.as_deref());
+    let remux_resume = webos && query_flag(query.remux_resume.as_deref());
     let mode = StreamMode::parse(query.mode.as_deref());
     let probe_path = path.clone();
     let tracks = tokio::task::spawn_blocking(move || media::probe_tracks(&probe_path))
@@ -1680,59 +1722,119 @@ async fn nas_media_stream(
 
     // Remux con -c:v copy solo puede cortar en un fotograma clave. Un salto
     // a un segundo concreto recodifica para empezar exactamente en ese punto.
-    let mode = if mode == StreamMode::Remux && start > 0.4 {
+    // En webOS, remux_resume=1 vuelve a abrir el remux en el fotograma clave.
+    let mut actual_start = start;
+    let mode = if remux_resume && mode == StreamMode::Remux && start > 0.4 {
+        let key_path = path.clone();
+        let key_at = start;
+        actual_start = tokio::task::spawn_blocking(move || media::keyframe_at_or_before(&key_path, key_at))
+            .await
+            .unwrap_or(start);
+        start = actual_start;
+        StreamMode::Remux
+    } else if mode == StreamMode::Remux && start > 0.4 {
         StreamMode::Vaapi
     } else {
         mode
     };
-    let (child, stdout, first, used) = match mode {
+    let (child, stdout, first, used, webos_log) = match mode {
         StreamMode::Remux => {
-            let args = media::remux_args(
-                &path,
-                audio_index,
-                audio_codec.as_deref().unwrap_or("aac"),
-                &audio_profile,
-                start,
-            );
+            let args = if webos {
+                media::remux_args_webos(
+                    &path,
+                    audio_index,
+                    audio_codec.as_deref().unwrap_or("aac"),
+                    &audio_profile,
+                    start,
+                )
+            } else {
+                media::remux_args(
+                    &path,
+                    audio_index,
+                    audio_codec.as_deref().unwrap_or("aac"),
+                    &audio_profile,
+                    start,
+                )
+            };
             let args = without_missing_audio(args, audio_codec.is_some());
-            let started = start_ffmpeg(&args).await.map_err(ApiError::bad)?;
-            (started.0, started.1, started.2, StreamMode::Remux)
+            if webos {
+                let started = start_ffmpeg_webos(&args, &query.path).await.map_err(ApiError::bad)?;
+                (started.0, started.1, started.2, StreamMode::Remux, Some(started.3))
+            } else {
+                let started = start_ffmpeg(&args).await.map_err(ApiError::bad)?;
+                (started.0, started.1, started.2, StreamMode::Remux, None)
+            }
         }
         StreamMode::Software => {
-            let args = without_missing_audio(media::software_args(&path, audio_index, start), audio_codec.is_some());
-            let started = start_ffmpeg(&args).await.map_err(ApiError::bad)?;
-            (started.0, started.1, started.2, StreamMode::Software)
+            let args = if webos {
+                media::software_args_webos(&path, audio_index, start)
+            } else {
+                media::software_args(&path, audio_index, start)
+            };
+            let args = without_missing_audio(args, audio_codec.is_some());
+            if webos {
+                let started = start_ffmpeg_webos(&args, &query.path).await.map_err(ApiError::bad)?;
+                (started.0, started.1, started.2, StreamMode::Software, Some(started.3))
+            } else {
+                let started = start_ffmpeg(&args).await.map_err(ApiError::bad)?;
+                (started.0, started.1, started.2, StreamMode::Software, None)
+            }
         }
         StreamMode::Vaapi => {
             let mut started = None;
             if media::vaapi_available() {
-                let args = without_missing_audio(media::vaapi_args(&path, audio_index, start), audio_codec.is_some());
-                if let Ok(ok) = start_ffmpeg(&args).await {
-                    started = Some((ok, StreamMode::Vaapi));
+                let args = if webos {
+                    media::vaapi_args_webos(&path, audio_index, start)
+                } else {
+                    media::vaapi_args(&path, audio_index, start)
+                };
+                let args = without_missing_audio(args, audio_codec.is_some());
+                if webos {
+                    if let Ok(ok) = start_ffmpeg_webos(&args, &query.path).await {
+                        started = Some((ok.0, ok.1, ok.2, StreamMode::Vaapi, Some(ok.3)));
+                    }
+                } else if let Ok(ok) = start_ffmpeg(&args).await {
+                    started = Some((ok.0, ok.1, ok.2, StreamMode::Vaapi, None));
                 }
             }
-            if let Some((ok, used)) = started {
-                (ok.0, ok.1, ok.2, used)
+            if let Some(ok) = started {
+                ok
             } else {
-                let args = without_missing_audio(
-                    media::software_args(&path, audio_index, start),
-                    audio_codec.is_some(),
-                );
-                let ok = start_ffmpeg(&args).await.map_err(ApiError::bad)?;
-                (ok.0, ok.1, ok.2, StreamMode::Software)
+                let args = if webos {
+                    media::software_args_webos(&path, audio_index, start)
+                } else {
+                    media::software_args(&path, audio_index, start)
+                };
+                let args = without_missing_audio(args, audio_codec.is_some());
+                if webos {
+                    let ok = start_ffmpeg_webos(&args, &query.path).await.map_err(ApiError::bad)?;
+                    (ok.0, ok.1, ok.2, StreamMode::Software, Some(ok.3))
+                } else {
+                    let ok = start_ffmpeg(&args).await.map_err(ApiError::bad)?;
+                    (ok.0, ok.1, ok.2, StreamMode::Software, None)
+                }
             }
         }
     };
 
-    let stream = ffmpeg_stream(child, stdout, first);
-    Response::builder()
+    let mut response = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "video/mp4")
         .header(header::CACHE_CONTROL, "no-store")
-        .header(header::ACCEPT_RANGES, "none")
-        .header("X-Media-Mode", used.as_str())
-        .body(Body::from_stream(stream))
-        .map_err(|e| ApiError::bad(e.to_string()))
+        .header("X-Media-Mode", used.as_str());
+    if webos {
+        response = response.header("X-Kitsu-Actual-Start", format!("{actual_start:.3}"));
+        let stream = ffmpeg_stream_webos(child, stdout, first, webos_log);
+        response
+            .body(Body::from_stream(stream))
+            .map_err(|e| ApiError::bad(e.to_string()))
+    } else {
+        let stream = ffmpeg_stream(child, stdout, first);
+        response
+            .header(header::ACCEPT_RANGES, "none")
+            .body(Body::from_stream(stream))
+            .map_err(|e| ApiError::bad(e.to_string()))
+    }
 }
 
 #[derive(Deserialize)]
@@ -2126,6 +2228,172 @@ impl Drop for FfmpegStreamChild {
             let _ = child.wait().await;
         });
     }
+}
+
+struct WebOsStreamLog {
+    path: String,
+    stderr: std::sync::Arc<parking_lot::Mutex<Vec<u8>>>,
+    bytes: u64,
+    logged: bool,
+}
+
+impl WebOsStreamLog {
+    fn finish(&mut self, status: Option<std::process::ExitStatus>) {
+        if self.logged {
+            return;
+        }
+        self.logged = true;
+        let tail = self.stderr.lock().clone();
+        let tail = String::from_utf8_lossy(&tail);
+        let code = status
+            .and_then(|item| item.code())
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "desconocido".into());
+        tracing::warn!(
+            "webos stream path={} bytes={} ffmpeg_exit={} stderr_tail={}",
+            self.path,
+            self.bytes,
+            code,
+            tail.trim()
+        );
+    }
+}
+
+impl Drop for WebOsStreamLog {
+    fn drop(&mut self) {
+        self.finish(None);
+    }
+}
+
+fn drain_ffmpeg_stderr(stderr: tokio::process::ChildStderr) -> std::sync::Arc<parking_lot::Mutex<Vec<u8>>> {
+    let tail = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let sink = tail.clone();
+    tokio::spawn(async move {
+        let mut stderr = stderr;
+        let mut buf = [0u8; 1024];
+        loop {
+            match stderr.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut guard = sink.lock();
+                    guard.extend_from_slice(&buf[..n]);
+                    if guard.len() > 2048 {
+                        let extra = guard.len() - 2048;
+                        guard.drain(..extra);
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+    tail
+}
+
+async fn start_ffmpeg_webos(
+    args: &[String],
+    path: &str,
+) -> Result<
+    (
+        tokio::process::Child,
+        tokio::process::ChildStdout,
+        Vec<u8>,
+        WebOsStreamLog,
+    ),
+    String,
+> {
+    let mut child = tokio::process::Command::new(media::ffmpeg_bin())
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("No se pudo ejecutar ffmpeg: {e}"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "ffmpeg no abrió stderr".to_string())?;
+    let log = WebOsStreamLog {
+        path: path.to_string(),
+        stderr: drain_ffmpeg_stderr(stderr),
+        bytes: 0,
+        logged: false,
+    };
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ffmpeg no abrió la salida".to_string())?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let read = tokio::time::timeout(Duration::from_secs(90), stdout.read(&mut buf)).await;
+    match read {
+        Ok(Ok(0)) => {
+            let status = child.wait().await.ok();
+            let mut log = log;
+            log.finish(status);
+            Err(format!(
+                "ffmpeg terminó sin datos{}",
+                status
+                    .and_then(|s| s.code())
+                    .map(|code| format!(" (código {code})"))
+                    .unwrap_or_default()
+            ))
+        }
+        Ok(Ok(n)) => {
+            buf.truncate(n);
+            Ok((child, stdout, buf, log))
+        }
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => {
+            let _ = child.kill().await;
+            Err("ffmpeg tardó demasiado en arrancar".into())
+        }
+    }
+}
+
+fn ffmpeg_stream_webos(
+    child: tokio::process::Child,
+    stdout: tokio::process::ChildStdout,
+    first: Vec<u8>,
+    log: Option<WebOsStreamLog>,
+) -> impl futures_util::Stream<Item = Result<bytes::Bytes, io::Error>> {
+    let mut log = log.unwrap_or(WebOsStreamLog {
+        path: String::new(),
+        stderr: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+        bytes: 0,
+        logged: true,
+    });
+    log.bytes = first.len() as u64;
+    stream::unfold(
+        (FfmpegStreamChild(Some(child)), stdout, Some(first), log),
+        |(mut child, mut stdout, first, mut log)| async move {
+            if let Some(first) = first {
+                return Some((Ok(bytes::Bytes::from(first)), (child, stdout, None, log)));
+            }
+            let mut buf = vec![0u8; 64 * 1024];
+            match stdout.read(&mut buf).await {
+                Ok(0) => {
+                    let status = if let Some(inner) = child.0.as_mut() {
+                        inner.wait().await.ok()
+                    } else {
+                        None
+                    };
+                    child.0.take();
+                    log.finish(status);
+                    None
+                }
+                Ok(n) => {
+                    log.bytes += n as u64;
+                    buf.truncate(n);
+                    Some((Ok(bytes::Bytes::from(buf)), (child, stdout, None, log)))
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                    Some((Ok(bytes::Bytes::new()), (child, stdout, None, log)))
+                }
+                Err(err) => Some((Err(err), (child, stdout, None, log))),
+            }
+        },
+    )
 }
 
 fn ffmpeg_stream(

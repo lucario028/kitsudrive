@@ -55,6 +55,10 @@ const state = {
   preparingSubtitles: false,
   playerHlsPlaybackStarted: false,
   preplayOpenedAt: 0,
+  webosLastValidTime: 0,
+  webosResumeCount: 0,
+  webosRemuxResume: false,
+  webosRecovering: false,
   playerSmoothSince: 0,
   playerLastBufferedEnd: 0,
   playerFinished: false,
@@ -1970,6 +1974,10 @@ async function playMedia(path, name) {
   state.playerStarting = false;
   state.preparingSubtitles = false;
   state.playerHlsPlaybackStarted = false;
+  state.webosLastValidTime = 0;
+  state.webosResumeCount = 0;
+  state.webosRemuxResume = false;
+  state.webosRecovering = false;
   state.playerBackAt = 0;
   stopSubtitleTick();
   showSubtitleWait(false);
@@ -2554,6 +2562,10 @@ function togglePlayerPlayback() {
     return;
   }
   if (video.paused || state.userPaused) {
+    if (webosPlayNeedsRemux(video)) {
+      resumeWebOsRemux(state.webosLastValidTime, false);
+      return;
+    }
     state.userPaused = false;
     state.playerFinished = false;
     cancelPlayerRetry();
@@ -2714,6 +2726,12 @@ function isIos() {
   return isIphoneOrIpad();
 }
 
+function isWebOsTv() {
+  if (isIos()) return false;
+  const ua = navigator.userAgent || "";
+  return /Web0S|webOS|NetCast/i.test(ua);
+}
+
 function playerAggressiveRecovery() {
   return isIos();
 }
@@ -2756,7 +2774,7 @@ async function stopHlsSession() {
   } catch (_) {}
 }
 
-function mediaStreamUrl(path, audio, mode, start) {
+function mediaStreamUrl(path, audio, mode, start, remuxResume) {
   const q = new URLSearchParams({
     path,
     token: state.token,
@@ -2764,7 +2782,66 @@ function mediaStreamUrl(path, audio, mode, start) {
     mode: mode || "remux",
     start: String(start || 0),
   });
+  if (isWebOsTv()) {
+    q.set("client", "webos");
+    if (remuxResume) q.set("remux_resume", "1");
+  }
   return `/api/v1/nas/media/stream?${q}`;
+}
+
+function noteWebOsValidTime(video) {
+  if (!isWebOsTv() || !video || !state.playerStarted) return;
+  if (video.paused || video.ended) return;
+  const now = playerRealTime();
+  if (!(now > 0.2)) return;
+  if ((state.webosLastValidTime || 0) > 2 && now < 1) return;
+  if (now + 0.05 >= (state.webosLastValidTime || 0)) {
+    state.webosLastValidTime = now;
+    state.playerLastPosition = now;
+  }
+}
+
+function webosPrematureStop() {
+  if (!isWebOsTv() || !state.playerStarted || state.userPaused) return false;
+  const duration = playerKnownDuration();
+  const last = state.webosLastValidTime || 0;
+  return duration > 0 && last > 2 && last < duration - 5;
+}
+
+async function resolveWebOsKeyframe(at) {
+  const fallback = Math.max(0, Number(at) || 0);
+  try {
+    const data = await api(`/api/v1/nas/media/keyframe?path=${encodeURIComponent(state.playerPath)}&at=${encodeURIComponent(String(fallback))}`);
+    const start = data && Number(data.start);
+    if (Number.isFinite(start) && start >= 0) return start;
+  } catch (_) {}
+  return fallback;
+}
+
+async function resumeWebOsRemux(fromTime, automatic) {
+  if (!isWebOsTv() || state.webosRecovering || state.userPaused) return false;
+  if (automatic && (state.webosResumeCount || 0) >= 3) return false;
+  const resumeFrom = Math.max(0, Number(fromTime) || state.webosLastValidTime || 0);
+  if (!(resumeFrom > 0.4)) return false;
+  state.webosRecovering = true;
+  if (automatic) state.webosResumeCount = (state.webosResumeCount || 0) + 1;
+  state.userPaused = false;
+  state.playerFinished = false;
+  cancelPlayerRetry();
+  setPlayerBuffering(true, "Cargando…");
+  const keyframe = await resolveWebOsKeyframe(resumeFrom);
+  state.playerStart = keyframe;
+  state.webosRemuxResume = true;
+  updatePlayerClock(resumeFrom);
+  loadPlayerStream(keyframe);
+  startSubtitleTick();
+  renderPlayerSubs();
+  state.webosRecovering = false;
+  return true;
+}
+
+function webosPlayNeedsRemux(video) {
+  return !!(isWebOsTv() && video && video.ended && webosPrematureStop());
 }
 
 function subtitleUrl(path, track) {
@@ -2817,6 +2894,8 @@ function loadPlayerStream(start) {
   const audio = Number(($("player-stage-audio").value || $("player-audio").value || 0));
   const mode = $("player-stage-mode").value || $("player-mode").value || "remux";
   const resumeAt = start > 0.4 ? start : 0;
+  const remuxResume = !!(isWebOsTv() && state.webosRemuxResume);
+  state.webosRemuxResume = false;
   state.playerStart = resumeAt;
   state.playerStarted = true;
   video.volume = volume;
@@ -2825,7 +2904,7 @@ function loadPlayerStream(start) {
     loadIosPlayerStream(video, audio, mode, resumeAt);
     return;
   }
-  video.src = mediaStreamUrl(state.playerPath, audio, mode, resumeAt);
+  video.src = mediaStreamUrl(state.playerPath, audio, mode, resumeAt, remuxResume);
   video.load();
   applySubtitle();
   const ready = () => {
@@ -2842,6 +2921,10 @@ function loadPlayerStream(start) {
     syncPlayerVolumeUi();
     notePlayerProgress();
     noteHlsPlaybackStarted(video);
+    if (isWebOsTv()) {
+      startSubtitleTick();
+      renderPlayerSubs();
+    }
     startPlayerWatchdog();
   };
   state.playerReadyHandler = ready;
@@ -3335,7 +3418,10 @@ function bindPlayerStageEvents() {
     if (!state.playerSeeking) updatePlayerClock(playerRealTime());
     renderPlayerSubs();
     if (!video.paused) notePlayerProgress();
-    if (state.playerStarted) state.playerLastPosition = playerRealTime();
+    if (state.playerStarted) {
+      if (isWebOsTv()) noteWebOsValidTime(video);
+      else state.playerLastPosition = playerRealTime();
+    }
   });
   ["waiting", "stalled", "seeking", "loadstart"].forEach((name) => {
     video.addEventListener(name, () => {
@@ -3356,6 +3442,10 @@ function bindPlayerStageEvents() {
       state.playerFinished = true;
       setPlayerBuffering(false);
       stopPlayerWatchdog();
+      return;
+    }
+    if (webosPrematureStop()) {
+      resumeWebOsRemux(state.webosLastValidTime, true);
       return;
     }
     if (!state.userPaused && playerAggressiveRecovery()) schedulePlayerReconnect("ended");
@@ -3616,6 +3706,10 @@ function bindPlayerMediaSession() {
     navigator.mediaSession.setActionHandler("play", () => {
       const video = $("player-video");
       if (!video || !state.playerStarted) return;
+      if (webosPlayNeedsRemux(video)) {
+        resumeWebOsRemux(state.webosLastValidTime, false);
+        return;
+      }
       state.userPaused = false;
       state.playerFinished = false;
       cancelPlayerRetry();
@@ -3958,7 +4052,13 @@ function onPlayerKeydown(ev) {
     showPlayerHud();
     return true;
   }
-  if (code === 415) { ev.preventDefault(); $("player-video").play().catch(() => {}); return true; }
+  if (code === 415) {
+    ev.preventDefault();
+    const video = $("player-video");
+    if (webosPlayNeedsRemux(video)) resumeWebOsRemux(state.webosLastValidTime, false);
+    else if (video) video.play().catch(() => {});
+    return true;
+  }
   if (code === 19) { ev.preventDefault(); $("player-video").pause(); return true; }
   if (code === 413) { ev.preventDefault(); closePlayer(); return true; }
   if (code === 412) { ev.preventDefault(); queueSkipPlayer(-10); return true; }
@@ -7921,6 +8021,7 @@ function savePlaybackProgress(force, forcedPosition) {
   if (!state.userProfile || !state.playerPath || mediaKind(state.playerName || "") !== "video") return;
   if (!state.playerStarted && !force) return;
   let position = Number.isFinite(forcedPosition) ? forcedPosition : (state.playerStarted ? playerRealTime() : (state.playerLastPosition || 0));
+  if (isWebOsTv() && position < 1 && (state.webosLastValidTime || 0) > 2) position = state.webosLastValidTime;
   if (position < 1 && (state.playerLastPosition || 0) > 1) position = state.playerLastPosition;
   if (!state.playerStarted && position < 1) return;
   if (position > 0) state.playerLastPosition = position;
