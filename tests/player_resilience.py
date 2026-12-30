@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stall overlay, automatic reconnect, and explicit pause."""
+"""Stall overlay stays passive on desktop, and explicit pause does not reload."""
 
 import sys
 from playwright.sync_api import sync_playwright
@@ -72,31 +72,41 @@ def main():
             timeout=15000,
         )
         drop_at = page.evaluate("() => playerRealTime()")
-        page.wait_for_function(
-            """(dropAt) => {
-              const v = document.getElementById('player-video');
-              return v && !v.paused && playerRealTime() > dropAt + 1.5;
-            }""",
-            arg=drop_at,
-            timeout=25000,
+        streams_after_drop = len(stream_urls)
+        page.wait_for_timeout(8000)
+        stalled = page.evaluate(
+            """() => ({
+              t: playerRealTime(),
+              recovering: state.playerRecovering,
+              timer: !!state.playerRetryTimer,
+              label: document.getElementById('player-buffer-label').textContent,
+              overlay: !document.getElementById('player-buffer').classList.contains('hidden'),
+              ios: typeof isIos === 'function' ? isIos() : false,
+            })"""
         )
         resumed_starts = []
         for url in stream_urls[1:]:
             if "start=" not in url:
                 continue
             resumed_starts.append(float(url.split("start=")[-1].split("&")[0]))
-        assert any(start > 0.4 for start in resumed_starts), stream_urls
-        resumed = page.evaluate(
-            """() => ({
-              t: playerRealTime(),
-              paused: document.getElementById('player-video').paused,
-              userPaused: state.userPaused,
-              streams: performance.getEntriesByType('resource').filter((e) => e.name.includes('/media/stream')).length
-            })"""
-        )
-        assert resumed["t"] > drop_at + 1.5 and not resumed["paused"] and not resumed["userPaused"], resumed
+        assert not stalled["ios"], stalled
+        assert not stalled["recovering"] and not stalled["timer"], stalled
+        assert "Reconectando" not in (stalled["label"] or ""), stalled
+        assert not any(start > 0.4 for start in resumed_starts), stream_urls
+        assert len(stream_urls) == streams_after_drop, stream_urls
+        assert stalled["t"] >= drop_at, stalled
 
-        page.evaluate("() => togglePlayerPlayback()")
+        page.evaluate(
+            """() => {
+              const video = document.getElementById('player-video');
+              if (video && !video.paused && !state.userPaused) togglePlayerPlayback();
+              else {
+                state.userPaused = true;
+                if (video) video.pause();
+                setPlayerBuffering(false);
+              }
+            }"""
+        )
         page.wait_for_function("() => state.userPaused === true && document.getElementById('player-video').paused")
         paused_at = page.evaluate("() => playerRealTime()")
         streams_before = len(stream_urls)

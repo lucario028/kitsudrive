@@ -195,8 +195,49 @@ def main():
               };
             }"""
         )
-        assert desktop["recovering"] and "Reconectando" in desktop["label"], desktop
+        assert not desktop["recovering"] and "Reconectando" not in desktop["label"], desktop
         context.close()
+
+        ios = browser.new_context(
+            viewport={"width": 390, "height": 844},
+            user_agent="Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+        )
+        ios.add_init_script(
+            f"localStorage.setItem('openlist-descargas-token', {TOKEN!r});"
+        )
+        ios_page = ios.new_page()
+        ios_page.goto(BASE + "/", wait_until="domcontentloaded", timeout=15000)
+        ios_page.wait_for_selector("#app:not(.hidden)", timeout=15000)
+        ensure_profile(ios_page)
+        ios_page.wait_for_function("() => typeof playerWatchdogTick === 'function' && isIos()")
+        arm_player(ios_page)
+        recovered = ios_page.evaluate(
+            """() => {
+              const video = document.getElementById('player-video');
+              state.hlsSession = '';
+              state.playerHlsPlaybackStarted = true;
+              state.playerStreamLoading = false;
+              state.preparingSubtitles = false;
+              state.playerRecovering = false;
+              state.playerRetryTimer = null;
+              state.playerLastTime = 1;
+              state.playerLastBufferedEnd = 1;
+              state.playerLastProgressAt = Date.now() - 7000;
+              Object.defineProperty(video, 'currentTime', { configurable: true, get: () => 1 });
+              Object.defineProperty(video, 'paused', { configurable: true, get: () => true });
+              Object.defineProperty(video, 'readyState', { configurable: true, get: () => 4 });
+              Object.defineProperty(video, 'networkState', { configurable: true, get: () => HTMLMediaElement.NETWORK_IDLE });
+              video.play = () => Promise.resolve();
+              playerWatchdogTick();
+              return {
+                ios: isIos(),
+                recovering: state.playerRecovering,
+                label: document.getElementById('player-buffer-label').textContent,
+              };
+            }"""
+        )
+        assert recovered["ios"] and recovered["recovering"] and "Reconectando" in recovered["label"], recovered
+        ios.close()
         browser.close()
     print("player hls watchdog ok")
 

@@ -54,6 +54,7 @@ const state = {
   playerStreamLoading: false,
   preparingSubtitles: false,
   playerHlsPlaybackStarted: false,
+  preplayOpenedAt: 0,
   playerSmoothSince: 0,
   playerLastBufferedEnd: 0,
   playerFinished: false,
@@ -1826,7 +1827,11 @@ function bindNasList(list) {
     row.addEventListener("pointerup", () => clearTimeout(timer));
     row.addEventListener("pointerleave", () => clearTimeout(timer));
     row.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter") row.querySelector("[data-open]").click();
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        row.querySelector("[data-open]").click();
+      }
     });
     row.addEventListener("contextmenu", (ev) => {
       ev.preventDefault();
@@ -1981,6 +1986,7 @@ async function playMedia(path, name) {
   $("player").classList.remove("player-playing");
   $("player-setup").classList.remove("hidden");
   $("player-stage").classList.add("hidden");
+  state.preplayOpenedAt = Date.now();
   closePlayerTracksPanel();
   if (kind !== "video") {
     $("player-controls").classList.add("hidden");
@@ -2704,6 +2710,14 @@ function isIphoneOrIpad() {
   return false;
 }
 
+function isIos() {
+  return isIphoneOrIpad();
+}
+
+function playerAggressiveRecovery() {
+  return isIos();
+}
+
 function playerUsesHls() {
   return isIphoneOrIpad() || !!state.hlsSession;
 }
@@ -3314,7 +3328,7 @@ function bindPlayerStageEvents() {
     }
     if (state.playerStarted) {
       setPlayerBuffering(true, "Cargando…");
-      resumePlayerIfBuffered();
+      if (playerAggressiveRecovery()) resumePlayerIfBuffered();
     }
   });
   video.addEventListener("timeupdate", () => {
@@ -3333,7 +3347,8 @@ function bindPlayerStageEvents() {
   ["playing", "canplay", "canplaythrough", "seeked", "progress"].forEach((name) => {
     video.addEventListener(name, () => {
       if (name === "playing" || name === "seeked") notePlayerProgress();
-      resumePlayerIfBuffered();
+      if (playerAggressiveRecovery()) resumePlayerIfBuffered();
+      else if (name === "playing" || name === "canplay" || name === "seeked") setPlayerBuffering(false);
     });
   });
   video.addEventListener("ended", () => {
@@ -3343,13 +3358,15 @@ function bindPlayerStageEvents() {
       stopPlayerWatchdog();
       return;
     }
-    if (!state.userPaused) schedulePlayerReconnect("ended");
+    if (!state.userPaused && playerAggressiveRecovery()) schedulePlayerReconnect("ended");
+    else setPlayerBuffering(false);
   });
   video.addEventListener("error", () => {
     if (state.userPaused || !state.playerStarted || state.playerFinished) return;
     state.playerStreamLoading = false;
     state.playerRecovering = false;
-    schedulePlayerReconnect("error");
+    if (playerAggressiveRecovery()) schedulePlayerReconnect("error");
+    else setPlayerBuffering(true, "Cargando…");
   });
   video.addEventListener("webkitbeginfullscreen", () => {
     if (isIphoneOrIpad()) attachIosNativeSubtitleFallback();
@@ -3516,6 +3533,8 @@ function onPreplayKeydown(ev) {
   const space = ev.key === " " || ev.key === "Spacebar" || code === 32;
   if (enter || space) {
     ev.preventDefault();
+    if (ev.repeat) return true;
+    if (enter && Date.now() < (state.preplayOpenedAt || 0) + 250) return true;
     const el = document.activeElement;
     if (el && $("player-setup").contains(el) && playerInteractiveFocus(el)) {
       if (el.id === "player-play" || el.id === "player-live-transcode") requestAppFullscreen();
@@ -3583,6 +3602,7 @@ function notePlayerProgress() {
 }
 
 function resumePlayerIfBuffered() {
+  if (!playerAggressiveRecovery()) return;
   const video = $("player-video");
   if (!video || !state.playerStarted || state.userPaused || state.playerFinished || state.playerStreamLoading) return;
   if (playerBufferedEnd(video) > video.currentTime + 0.3) {
@@ -3642,6 +3662,12 @@ function playerWatchdogTick() {
     state.playerLastProgressAt = Date.now();
     return;
   }
+  if (!playerAggressiveRecovery()) {
+    if (state.playerStreamLoading || (playerUsesHls() && hlsStartupPending(video))) {
+      setPlayerBuffering(true, bufferingStatusLabel());
+    }
+    return;
+  }
   if (state.playerStreamLoading) {
     setPlayerBuffering(true, bufferingStatusLabel());
     const waited = Date.now() - (state.playerLoadStartedAt || Date.now());
@@ -3695,6 +3721,7 @@ function playerWatchdogTick() {
 }
 
 function schedulePlayerReconnect(reason) {
+  if (!playerAggressiveRecovery()) return;
   if (state.preparingSubtitles) return;
   if (state.userPaused || state.playerFinished || !state.playerStarted) return;
   const video = $("player-video");
@@ -4165,7 +4192,12 @@ async function openCast(path, name) {
   state.castScanned = false;
   state.castDevices = [];
   $("cast-name").textContent = name;
-  $("cast-modal").classList.remove("hidden");
+  const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+  const modal = $("cast-modal");
+  if (fsEl && modal && !fsEl.contains(modal)) {
+    await exitPlayerFullscreen();
+  }
+  modal.classList.remove("hidden");
   if ($("cast-step-type")) $("cast-step-type").classList.remove("hidden");
   if ($("cast-step-scan")) $("cast-step-scan").classList.add("hidden");
   if ($("cast-manual-box")) $("cast-manual-box").classList.add("hidden");

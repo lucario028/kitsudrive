@@ -577,11 +577,68 @@ label.check { display: flex; gap: 8px; align-items: center; }
 }
 video::cue { opacity: 0; }
 
+@media (min-width: 2560px) {
+  #player-subs-overlay span,
+  .player-stage .player-subs span,
+  .player-stage .player-subtitles-overlay span {
+    font-size: calc(4.5vh * var(--sub-scale, 1));
+    padding: 0.35em 0.7em;
+  }
+  .player-hud,
+  .player-hud-top,
+  .player-hud-bottom,
+  .player-tracks-panel,
+  #player-buffer {
+    font-size: clamp(1.7rem, 2.1vh, 2.5rem);
+  }
+  .player-hud-top strong,
+  .player-seek-row strong,
+  #player-buffer-label {
+    font-size: 1em;
+  }
+  .player-hud-top,
+  .player-hud-bottom {
+    padding-left: 28px;
+    padding-right: 28px;
+  }
+  .player-icon-btn {
+    width: 76px;
+    height: 76px;
+  }
+  .player-icon-btn svg {
+    width: 40px;
+    height: 40px;
+  }
+  .player-tracks-panel {
+    width: min(680px, 42vw);
+    padding: 28px;
+    gap: 20px;
+  }
+  .player-stage.panel-open .player-hud {
+    right: min(680px, 42vw);
+  }
+  .player-stage.panel-open .player-subs,
+  .player-stage.panel-open .player-subtitles-overlay {
+    right: calc(8% + min(680px, 42vw));
+  }
+  #player-buffer .spinner {
+    width: 64px;
+    height: 64px;
+    border-width: 5px;
+  }
+  .player-goto .field,
+  .player-goto-box .field {
+    width: 7.2rem;
+    font-size: 1em;
+  }
+}
+
 .modal {
   position: fixed; inset: 0; z-index: 26;
   background: color-mix(in srgb, var(--md-sys-color-scrim) 46%, transparent);
   display: grid; justify-items: end; align-items: stretch;
 }
+#cast-modal { z-index: 10050; }
 .modal-card {
   width: min(480px, 100%);
   height: 100%;

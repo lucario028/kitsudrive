@@ -79,5 +79,5 @@ async fn el_reproductor_se_reconecta_si_el_stream_se_corta() {
         .arg("disco1/corte.mp4")
         .status()
         .expect("python3");
-    assert!(status.success(), "la recuperación automática del reproductor falló");
+    assert!(status.success(), "el buffering pasivo del reproductor falló");
 }

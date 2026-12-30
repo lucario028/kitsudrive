@@ -55,6 +55,7 @@ jobs:
             echo "kitsuDrive ${GITHUB_SHA::7} · $(date -u +%Y-%m-%d)"
             echo
             git log -20 --pretty=format:'- %s'
+            echo
           } > dist/RELEASE_NOTES.md
           echo "notes<<EOF" >> "$GITHUB_OUTPUT"
           cat dist/RELEASE_NOTES.md >> "$GITHUB_OUTPUT"
